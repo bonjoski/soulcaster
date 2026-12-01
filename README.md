@@ -154,3 +154,17 @@ gh attestation verify soulcaster_v0.3.0_darwin_arm64.tar.gz --repo bonjoski/soul
 ## License
 
 Apache-2.0
+
+---
+
+## Policy Manifest (`PPMS v1`) & Delegated Validation (`EPVP v1`)
+
+Inspect `soulcaster`'s canonical JSON policy manifest ([`policy.manifest.json`](policy.manifest.json)) or validate policy blocks fail-closed over `stdin` (zero `argv` secret leakage, zero interactive prompts):
+
+```bash
+# Emit canonical PPMS v1 policy manifest JSON
+soulcaster policy manifest
+
+# Validate an EPVP v1 policy envelope via stdin (exits 0 if valid, 1 if invalid)
+echo '{"protocol_version":"1.0","tool":"soulcaster","policy":{"slsa_level":"SLSA_BUILD_LEVEL_3","in_toto_provenance":true}}' | soulcaster policy validate --stdin
+```

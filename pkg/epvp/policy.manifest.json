@@ -1,0 +1,73 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "soulcaster",
+  "display_name": "Soulcaster Hermetic Compiler Attestation",
+  "version": "0.4.2",
+  "description": "Hermetic build wrapper emitting SLSA v1.0 and in-toto provenance attestations with TOCTOU defense.",
+  "category": "attestation",
+  "documentation_url": "https://github.com/bonjoski/soulcaster/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": ["slsa_level", "in_toto_provenance"],
+    "additionalProperties": false,
+    "properties": {
+      "slsa_level": {
+        "type": "string",
+        "enum": ["SLSA_BUILD_LEVEL_4", "SLSA_BUILD_LEVEL_3", "SLSA_BUILD_LEVEL_2", "SLSA_BUILD_LEVEL_1"],
+        "enum_order": ["SLSA_BUILD_LEVEL_4", "SLSA_BUILD_LEVEL_3", "SLSA_BUILD_LEVEL_2", "SLSA_BUILD_LEVEL_1"],
+        "default": "SLSA_BUILD_LEVEL_3",
+        "description": "Minimum SLSA build provenance assurance level",
+        "merge_strategy": "most_restrictive",
+        "ui": { "widget": "select", "label": "SLSA Build Level" }
+      },
+      "in_toto_provenance": {
+        "type": "boolean",
+        "default": true,
+        "description": "Emit signed in-toto v1 provenance statements for build outputs",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Emit in-toto Provenance" }
+      },
+      "toctou_defense_enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "Guard build artifacts against time-of-check/time-of-use tampering",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "TOCTOU Defense" }
+      },
+      "hermetic_network_isolation": {
+        "type": "boolean",
+        "default": true,
+        "description": "Block outbound network access during compiler invocations",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Hermetic Network Isolation" }
+      },
+      "strip_host_paths": {
+        "type": "boolean",
+        "default": true,
+        "description": "Strip host filesystem paths for reproducible binaries",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Strip Host Paths" }
+      },
+      "allowed_compilers": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["/usr/local/go/bin/go", "/usr/bin/go", "/usr/bin/clang", "/usr/bin/cargo"],
+        "description": "Trusted compiler binary paths permitted for attested builds",
+        "merge_strategy": "intersection",
+        "ui": { "widget": "path_list", "label": "Allowed Compilers" }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "slsa_level": "SLSA_BUILD_LEVEL_3",
+      "in_toto_provenance": true,
+      "toctou_defense_enabled": true,
+      "hermetic_network_isolation": true,
+      "strip_host_paths": true,
+      "allowed_compilers": ["/usr/local/go/bin/go", "/usr/bin/go", "/usr/bin/clang", "/usr/bin/cargo"]
+    }
+  }
+}

@@ -31,6 +31,8 @@ func main() {
 		os.Exit(runReceipt(os.Args[2:], os.Stdout, os.Stderr))
 	case "explain":
 		os.Exit(runExplain(os.Args[2:], os.Stdout, os.Stderr))
+	case "policy":
+		os.Exit(runPolicy(os.Args[2:]))
 	case "verify":
 		handleVerify(os.Args[2:])
 	case "verify-patch":
