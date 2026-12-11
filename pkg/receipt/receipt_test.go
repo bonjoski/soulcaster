@@ -2,8 +2,6 @@ package receipt
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 )
 
 func TestGenerateAndVerifyReceipt_LocalSLSACompatibility(t *testing.T) {
@@ -22,22 +21,24 @@ func TestGenerateAndVerifyReceipt_LocalSLSACompatibility(t *testing.T) {
 		t.Fatalf("write artifact: %v", err)
 	}
 
-	expectedSum := sha256.Sum256(payload)
-	expectedHex := hex.EncodeToString(expectedSum[:])
+	expectedDigests := pqc.DualBytesDigests(payload)
 
 	outPath := filepath.Join(tmp, "receipts", "provenance.intoto.jsonl")
 	res, err := Generate(Options{
 		ArtifactPath: artifactPath,
 		OutputPath:   outPath,
 		WorkDir:      tmp,
-		Version:      "0.4.0-test",
+		Version:      "0.5.0-test",
 	})
 	if err != nil {
 		t.Fatalf("Generate failed: %v", err)
 	}
 
-	if res.SHA256 != expectedHex {
-		t.Fatalf("SHA256 mismatch: got %s, want %s", res.SHA256, expectedHex)
+	if res.SHA512 != expectedDigests.SHA512 {
+		t.Fatalf("SHA512 mismatch: got %s, want %s", res.SHA512, expectedDigests.SHA512)
+	}
+	if res.SHA256 != expectedDigests.SHA256 {
+		t.Fatalf("SHA256 mismatch: got %s, want %s", res.SHA256, expectedDigests.SHA256)
 	}
 
 	// Verify file on disk is single-line JSONL compatible with verify-local-receipts.yml
@@ -61,12 +62,12 @@ func TestGenerateAndVerifyReceipt_LocalSLSACompatibility(t *testing.T) {
 		t.Fatalf("unexpected predicateType: %v", got)
 	}
 
-	// Verify ParseStatement and VerifyReceipt both succeed
-	stmt, err := VerifyReceipt(outPath, artifactPath)
+	// Verify ParseStatement and VerifyReceipt both succeed (including CNSA 2.0 strict mode)
+	stmt, err := VerifyReceiptWithOptions(outPath, artifactPath, true)
 	if err != nil {
-		t.Fatalf("VerifyReceipt failed on untampered artifact: %v", err)
+		t.Fatalf("VerifyReceiptWithOptions (strict) failed on untampered artifact: %v", err)
 	}
-	if len(stmt.Subject) != 1 || stmt.Subject[0].Digest["sha256"] != expectedHex {
+	if len(stmt.Subject) != 1 || stmt.Subject[0].Digest["sha512"] != expectedDigests.SHA512 || stmt.Subject[0].Digest["sha256"] != expectedDigests.SHA256 {
 		t.Fatalf("unexpected subject in verified receipt: %+v", stmt.Subject)
 	}
 	if stmt.Predicate.RunDetails.Builder.ID != intoto.SoulcasterBuilderID {
@@ -197,5 +198,50 @@ func TestGenerateReceipt_ZeroRawANSIEscapes(t *testing.T) {
 	}
 	if strings.Contains(string(res.JSONL), "[31m") {
 		t.Fatalf("generated receipt JSONL contains CSI fragment: %q", string(res.JSONL))
+	}
+}
+
+func TestVerifyReceipt_SplitDigestPoisoningAndStrictLegacyRejection(t *testing.T) {
+	tmp := t.TempDir()
+	art := filepath.Join(tmp, "app")
+	payload := []byte("dual-digest-verified-app")
+	if err := os.WriteFile(art, payload, 0755); err != nil {
+		t.Fatalf("write artifact: %v", err)
+	}
+	d := pqc.DualBytesDigests(payload)
+
+	// 1. Split-digest poisoning: matching sha512 + tampered sha256 MUST fail closed.
+	res, err := Generate(Options{ArtifactPath: art, WorkDir: tmp})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	res.Statement.Subject[0].Digest["sha256"] = strings.Repeat("0", 64)
+	poisonJSONL, _ := res.Statement.ToJSONL()
+	poisonPath := filepath.Join(tmp, "poison.intoto.jsonl")
+	_ = os.WriteFile(poisonPath, poisonJSONL, 0600)
+	if _, err := VerifyReceiptWithOptions(poisonPath, art, true); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch for split-digest poisoned receipt, got: %v", err)
+	}
+
+	// 2. Legacy sha256-only receipt passes non-strict, fails closed under strict mode.
+	delete(res.Statement.Subject[0].Digest, "sha512")
+	res.Statement.Subject[0].Digest["sha256"] = d.SHA256
+	legacyJSONL, _ := res.Statement.ToJSONL()
+	legacyPath := filepath.Join(tmp, "legacy.intoto.jsonl")
+	_ = os.WriteFile(legacyPath, legacyJSONL, 0600)
+
+	t.Setenv(pqc.CNSA2StrictEnv, "")
+	if _, err := VerifyReceiptWithOptions(legacyPath, art, false); err != nil {
+		t.Fatalf("expected legacy sha256-only receipt to pass non-strict, got: %v", err)
+	}
+	if _, err := VerifyReceiptWithOptions(legacyPath, art, true); !errors.Is(err, pqc.ErrLegacyRejectedStrict) {
+		t.Fatalf("expected ErrLegacyRejectedStrict for sha256-only receipt in strict mode, got: %v", err)
+	}
+
+	// 3. Multi-line JSONL smuggling MUST fail closed.
+	smuggledPath := filepath.Join(tmp, "smuggled.intoto.jsonl")
+	_ = os.WriteFile(smuggledPath, append(legacyJSONL, []byte(`{"extra":"line"}`+"\n")...), 0600)
+	if _, err := VerifyReceiptWithOptions(smuggledPath, art, false); err == nil {
+		t.Fatal("expected multi-line JSONL receipt to fail closed")
 	}
 }

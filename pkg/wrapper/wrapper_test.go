@@ -65,8 +65,11 @@ func Helper() string {
 		t.Errorf("Expected output binary %s, got %s", outBinary, res.OutputBinary)
 	}
 
-	if len(res.OutputDigest) != 64 {
-		t.Errorf("Expected 64-char sha256 output digest, got %q", res.OutputDigest)
+	if len(res.OutputDigest) != 128 {
+		t.Errorf("Expected 128-char sha512 output digest, got %q", res.OutputDigest)
+	}
+	if len(res.OutputSHA256) != 64 {
+		t.Errorf("Expected 64-char sha256 interop output digest, got %q", res.OutputSHA256)
 	}
 
 	// Verify captured source files count (go.mod, main.go, util.go = 3)
@@ -85,9 +88,13 @@ func Helper() string {
 		t.Fatalf("Generated attestation failed parsing: %v", err)
 	}
 
-	if stmt.Subject[0].Digest["sha256"] != res.OutputDigest {
-		t.Errorf("Attestation subject digest %s does not match wrapper result digest %s",
-			stmt.Subject[0].Digest["sha256"], res.OutputDigest)
+	if stmt.Subject[0].Digest["sha512"] != res.OutputDigest {
+		t.Errorf("Attestation subject sha512 digest %s does not match wrapper result digest %s",
+			stmt.Subject[0].Digest["sha512"], res.OutputDigest)
+	}
+	if stmt.Subject[0].Digest["sha256"] != res.OutputSHA256 {
+		t.Errorf("Attestation subject sha256 digest %s does not match wrapper result sha256 %s",
+			stmt.Subject[0].Digest["sha256"], res.OutputSHA256)
 	}
 
 	// Check that main.go and util.go are in source files list
@@ -96,8 +103,11 @@ func Helper() string {
 		if filepath.Base(src.Name) == "main.go" {
 			foundMain = true
 			expectedHash := GenerateSourceHash([]byte(mainGoContent))
-			if src.Digest["sha256"] != expectedHash {
-				t.Errorf("main.go hash mismatch: got %s, expected %s", src.Digest["sha256"], expectedHash)
+			if src.Digest["sha512"] != expectedHash {
+				t.Errorf("main.go sha512 hash mismatch: got %s, expected %s", src.Digest["sha512"], expectedHash)
+			}
+			if len(src.Digest["sha256"]) != 64 {
+				t.Errorf("main.go missing 64-char sha256 interop digest: got %q", src.Digest["sha256"])
 			}
 		}
 	}

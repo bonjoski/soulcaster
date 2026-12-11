@@ -63,7 +63,7 @@ Flags:
 			Code:           "SOULCASTER_RECEIPT_MISSING_ARTIFACT",
 			Summary:        "Specify an artifact path to generate a local SLSA v1.0 provenance receipt",
 			RemediationCmd: "soulcaster receipt --artifact dist/app --out receipts/provenance.intoto.jsonl",
-			WhyOneLiner:    "Soulcaster computes the artifact's SHA-256 digest and binds it to local git/builder metadata.",
+			WhyOneLiner:    "Soulcaster computes paired SHA-512 + SHA-256 artifact digests and binds them to local git/builder metadata.",
 			DeepWhy:        "Local provenance receipts follow the open-standard in-toto v1.0 Statement and SLSA v1.0 Provenance schema with zero SaaS dependencies, enabling offline and GitHub Actions verification.",
 			References:     []string{"https://slsa.dev/spec/v1.0/provenance"},
 			ExitCode:       1,
@@ -111,19 +111,20 @@ Flags:
 		return 0
 	}
 
-	shortSHA := res.SHA256
+	shortSHA := res.SHA512
 	if len(shortSHA) > 16 {
 		shortSHA = shortSHA[:16]
 	}
 	cleanName := ux.SanitizeTerminalText(res.Statement.Subject[0].Name)
 	cleanOut := ux.SanitizeTerminalText(res.OutputPath)
 
-	_, _ = fmt.Fprintf(stdout, "✓ soulcaster: emitted SLSA v1.0 receipt for %s (sha256:%s…)\n", cleanName, shortSHA)
+	_, _ = fmt.Fprintf(stdout, "✓ soulcaster: emitted SLSA v1.0 receipt for %s (sha512:%s…)\n", cleanName, shortSHA)
 	_, _ = fmt.Fprintf(stdout, "  File: %s\n", cleanOut)
 	if *showWhy {
 		_, _ = fmt.Fprintf(stdout, "  Why:  Portable local in-toto v1.0 / SLSA v1.0 proof verifiable offline or in GitHub Actions with zero cloud control plane.\n")
 		_, _ = fmt.Fprintf(stdout, "\n  Deep Dive (--why):\n")
-		_, _ = fmt.Fprintf(stdout, "  Subject SHA-256: %s (%d bytes)\n", res.SHA256, res.ArtifactSize)
+		_, _ = fmt.Fprintf(stdout, "  Subject SHA-512: %s (%d bytes)\n", res.SHA512, res.ArtifactSize)
+		_, _ = fmt.Fprintf(stdout, "  Subject SHA-256: %s (interop)\n", res.SHA256)
 		if res.Git.Commit != "" {
 			_, _ = fmt.Fprintf(stdout, "  Local Git State: commit=%s branch=%s dirty=%t\n", res.Git.Commit, ux.SanitizeTerminalText(res.Git.Branch), res.Git.Dirty)
 		}

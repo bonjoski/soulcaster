@@ -80,4 +80,23 @@ func TestVariantGateStatementValidationErrors(t *testing.T) {
 	if err := stmt.Validate(); err == nil {
 		t.Errorf("Expected validation failure for invalid type")
 	}
+
+	// Valid SHA-512-only CNSA 2.0 subject passes validation
+	valid512 := &VariantGateStatement{
+		Type:          StatementTypeV1,
+		PredicateType: VariantGatePredicateTypeV1,
+		Subject: []ResourceDescriptor{
+			{Name: "patch.diff", Digest: DigestSet{"sha512": strings.Repeat("b", 128)}},
+		},
+		Predicate: VariantGatePredicate{GateResult: GateResultPassed},
+	}
+	if err := valid512.Validate(); err != nil {
+		t.Errorf("Expected sha512-only variant gate statement to validate, got: %v", err)
+	}
+
+	// Malformed digest rejected fail-closed
+	valid512.Subject[0].Digest = DigestSet{"sha512": "short"}
+	if err := valid512.Validate(); err == nil {
+		t.Errorf("Expected malformed sha512 digest to fail validation")
+	}
 }

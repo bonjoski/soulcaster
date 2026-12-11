@@ -2,8 +2,6 @@ package verifier
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,7 +12,9 @@ import (
 
 	"github.com/bonjoski/soulcaster/pkg/astdiff"
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/bonjoski/soulcaster/pkg/version"
+	"github.com/bonjoski/soulcaster/pkg/wrapper"
 	"github.com/google/uuid"
 )
 
@@ -92,8 +92,9 @@ func VerifyVariant(opts VariantVerificationOptions) (*VariantVerificationResult,
 
 	// 3. Inspect target binary hardening invariants if provided
 	var hardReport *HardeningReport
+	var absBinary string
 	if opts.TargetBinary != "" {
-		absBinary := opts.TargetBinary
+		absBinary = opts.TargetBinary
 		if !filepath.IsAbs(absBinary) {
 			absBinary = filepath.Join(workDir, opts.TargetBinary)
 		}
@@ -150,30 +151,33 @@ func VerifyVariant(opts VariantVerificationOptions) (*VariantVerificationResult,
 	}
 
 	// 5. All variant fuzzing passed with 0 bypasses and defenses intact: emit in-toto statement assertion
-	diffHash := sha256.Sum256(diffBytes)
-	diffDigestHex := hex.EncodeToString(diffHash[:])
+	diffDigests := pqc.DualBytesDigests(diffBytes)
+	diffDigestHex := diffDigests.SHA512
 
 	subjects := []intoto.ResourceDescriptor{
 		{
 			Name: diffName,
 			Digest: intoto.DigestSet{
-				"sha256": diffDigestHex,
+				"sha512": diffDigests.SHA512,
+				"sha256": diffDigests.SHA256,
 			},
 		},
 	}
 
 	targetBinaryDigest := ""
-	if opts.TargetBinary != "" {
-		if binBytes, readErr := os.ReadFile(opts.TargetBinary); readErr == nil {
-			binHash := sha256.Sum256(binBytes)
-			targetBinaryDigest = hex.EncodeToString(binHash[:])
-			subjects = append(subjects, intoto.ResourceDescriptor{
-				Name: filepath.Base(opts.TargetBinary),
-				Digest: intoto.DigestSet{
-					"sha256": targetBinaryDigest,
-				},
-			})
+	if absBinary != "" {
+		binDigests, hashErr := wrapper.HashBinaryDual(absBinary)
+		if hashErr != nil {
+			return nil, fmt.Errorf("failed to hash target binary %q: %w", absBinary, hashErr)
 		}
+		targetBinaryDigest = binDigests.SHA512
+		subjects = append(subjects, intoto.ResourceDescriptor{
+			Name: filepath.Base(absBinary),
+			Digest: intoto.DigestSet{
+				"sha512": binDigests.SHA512,
+				"sha256": binDigests.SHA256,
+			},
+		})
 	}
 
 	var encodingCount, unicodeCount, overlongCount, nullCount int

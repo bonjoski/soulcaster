@@ -1,8 +1,6 @@
 package verifier
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +8,7 @@ import (
 
 	"github.com/bonjoski/soulcaster/pkg/astdiff"
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/bonjoski/soulcaster/pkg/version"
 	"github.com/google/uuid"
 )
@@ -125,14 +124,14 @@ func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error
 	if len(subjectBytes) == 0 {
 		subjectBytes = []byte("empty-patch")
 	}
-	hash := sha256.Sum256(subjectBytes)
-	subjDigest := hex.EncodeToString(hash[:])
+	subjDigests := pqc.DualBytesDigests(subjectBytes)
 
 	subjects := []intoto.ResourceDescriptor{
 		{
 			Name: subjectName,
 			Digest: intoto.DigestSet{
-				"sha256": subjDigest,
+				"sha512": subjDigests.SHA512,
+				"sha256": subjDigests.SHA256,
 			},
 		},
 	}

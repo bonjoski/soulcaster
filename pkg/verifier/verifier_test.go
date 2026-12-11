@@ -1,8 +1,7 @@
 package verifier
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,14 +9,19 @@ import (
 	"time"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 )
 
 func TestVerifierTamperedBinaryDetection(t *testing.T) {
 	tempDir := t.TempDir()
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		t.Fatalf("Failed to generate Ed25519 keypair: %v", err)
+		t.Fatalf("Failed to generate ML-DSA-87 keypair: %v", err)
+	}
+	pub, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+	if err != nil {
+		t.Fatalf("VerifyingKeyFromMLDSA87: %v", err)
 	}
 
 	binPath := filepath.Join(tempDir, "production_agent")
@@ -26,7 +30,7 @@ func TestVerifierTamperedBinaryDetection(t *testing.T) {
 		t.Fatalf("Failed to write binary: %v", err)
 	}
 
-	actualSha, err := hashFile(binPath)
+	actualDigests, err := hashFileDual(binPath)
 	if err != nil {
 		t.Fatalf("Failed to hash binary: %v", err)
 	}
@@ -34,19 +38,22 @@ func TestVerifierTamperedBinaryDetection(t *testing.T) {
 	now := time.Now().UTC()
 	subject := []intoto.ResourceDescriptor{
 		{
-			Name:   "production_agent",
-			URI:    "file://production_agent",
-			Digest: intoto.DigestSet{"sha256": actualSha},
+			Name: "production_agent",
+			URI:  "file://production_agent",
+			Digest: intoto.DigestSet{
+				"sha512": actualDigests.SHA512,
+				"sha256": actualDigests.SHA256,
+			},
 		},
 	}
 	stmt := intoto.NewStatement(
 		subject,
 		[]string{"go", "build", "-o", "production_agent", "."},
 		[]intoto.ResourceDescriptor{
-			{Name: "main.go", Digest: intoto.DigestSet{"sha256": "12345"}},
+			{Name: "main.go", Digest: intoto.DigestSet{"sha512": strings.Repeat("1", 128)}},
 		},
 		map[string]string{"GOOS": "linux"},
-		intoto.InternalParameters{SoulcasterVersion: "0.1.0", HermeticMode: true},
+		intoto.InternalParameters{SoulcasterVersion: "0.5.0", HermeticMode: true},
 		&now,
 		&now,
 		"inv-test",
@@ -67,7 +74,8 @@ func TestVerifierTamperedBinaryDetection(t *testing.T) {
 		BinaryPath:      binPath,
 		WorkDir:         tempDir,
 		VerifySources:   false,
-		TrustedKeys:     []ed25519.PublicKey{pub},
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     true,
 	}
 
 	res, err := Verify(opts)
@@ -95,37 +103,38 @@ func TestVerifierTamperedBinaryDetection(t *testing.T) {
 	}
 }
 
-func TestVerifierSourceVerification(t *testing.T) {
+func TestVerifierSourceVerificationAndSplitDigest(t *testing.T) {
 	tempDir := t.TempDir()
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		t.Fatalf("Failed to generate Ed25519 keypair: %v", err)
+		t.Fatalf("Failed to generate ML-DSA-87 keypair: %v", err)
 	}
+	pub, _ := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
 
 	binPath := filepath.Join(tempDir, "app")
 	if err := os.WriteFile(binPath, []byte("app_content"), 0755); err != nil {
 		t.Fatalf("Failed to write binary: %v", err)
 	}
-	binSha, _ := hashFile(binPath)
+	binDigests, _ := hashFileDual(binPath)
 
 	srcPath := filepath.Join(tempDir, "main.go")
 	if err := os.WriteFile(srcPath, []byte("package main\n"), 0644); err != nil {
 		t.Fatalf("Failed to write main.go: %v", err)
 	}
-	srcSha, _ := hashFile(srcPath)
+	srcDigests, _ := hashFileDual(srcPath)
 
 	now := time.Now().UTC()
 	stmt := intoto.NewStatement(
 		[]intoto.ResourceDescriptor{
-			{Name: "app", Digest: intoto.DigestSet{"sha256": binSha}},
+			{Name: "app", Digest: intoto.DigestSet{"sha512": binDigests.SHA512, "sha256": binDigests.SHA256}},
 		},
 		[]string{"go", "build", "-o", "app", "."},
 		[]intoto.ResourceDescriptor{
-			{Name: "main.go", Digest: intoto.DigestSet{"sha256": srcSha}},
+			{Name: "main.go", Digest: intoto.DigestSet{"sha512": srcDigests.SHA512, "sha256": srcDigests.SHA256}},
 		},
 		nil,
-		intoto.InternalParameters{SoulcasterVersion: "0.1.0"},
+		intoto.InternalParameters{SoulcasterVersion: "0.5.0"},
 		&now, &now, "inv-src", nil,
 	)
 	attestPath := filepath.Join(tempDir, "app.intoto.jsonl")
@@ -142,13 +151,60 @@ func TestVerifierSourceVerification(t *testing.T) {
 		BinaryPath:      binPath,
 		WorkDir:         tempDir,
 		VerifySources:   true,
-		TrustedKeys:     []ed25519.PublicKey{pub},
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     true,
 	})
 	if err != nil || !res.Passed {
 		t.Fatalf("Expected source verification to pass, got: %v", err)
 	}
 	if res.SourceFilesVerified != 1 {
 		t.Errorf("Expected 1 verified source file, got %d", res.SourceFilesVerified)
+	}
+
+	// Split-digest poisoning on binary subject (matching sha512 + wrong sha256) MUST fail closed!
+	stmt.Subject[0].Digest["sha256"] = strings.Repeat("0", 64)
+	_, splitSigned, err := intoto.SignStatementDSSE(stmt, priv)
+	if err != nil {
+		t.Fatalf("SignStatementDSSE split: %v", err)
+	}
+	splitPath := filepath.Join(tempDir, "split.intoto.jsonl")
+	_ = os.WriteFile(splitPath, splitSigned, 0600)
+	if _, err := Verify(Options{
+		AttestationPath: splitPath,
+		BinaryPath:      binPath,
+		WorkDir:         tempDir,
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     true,
+	}); !errors.Is(err, pqc.ErrDigestMismatch) {
+		t.Fatalf("Expected ErrDigestMismatch for split-digest poisoned subject, got: %v", err)
+	}
+
+	// Legacy sha256-only subject passes non-strict, fails closed under --cnsa2-strict!
+	stmt.Subject[0].Digest = intoto.DigestSet{"sha256": binDigests.SHA256}
+	_, legacySigned, err := intoto.SignStatementDSSE(stmt, priv)
+	if err != nil {
+		t.Fatalf("SignStatementDSSE legacy: %v", err)
+	}
+	legacyPath := filepath.Join(tempDir, "legacy.intoto.jsonl")
+	_ = os.WriteFile(legacyPath, legacySigned, 0600)
+	t.Setenv(pqc.CNSA2StrictEnv, "")
+	if _, err := Verify(Options{
+		AttestationPath: legacyPath,
+		BinaryPath:      binPath,
+		WorkDir:         tempDir,
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     false,
+	}); err != nil {
+		t.Fatalf("Expected legacy sha256-only subject to verify in non-strict mode, got: %v", err)
+	}
+	if _, err := Verify(Options{
+		AttestationPath: legacyPath,
+		BinaryPath:      binPath,
+		WorkDir:         tempDir,
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     true,
+	}); !errors.Is(err, pqc.ErrLegacyRejectedStrict) {
+		t.Fatalf("Expected ErrLegacyRejectedStrict for sha256-only subject under strict mode, got: %v", err)
 	}
 
 	if err := os.WriteFile(srcPath, []byte("package main // altered"), 0644); err != nil {
@@ -160,7 +216,8 @@ func TestVerifierSourceVerification(t *testing.T) {
 		BinaryPath:      binPath,
 		WorkDir:         tempDir,
 		VerifySources:   true,
-		TrustedKeys:     []ed25519.PublicKey{pub},
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     true,
 	})
 	if err == nil {
 		t.Fatalf("Expected source tampering to fail verification!")

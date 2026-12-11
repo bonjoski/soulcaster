@@ -1,4 +1,4 @@
 package version
 
 // Version is the single source of truth for the Soulcaster semantic version.
-const Version = "v0.4.2"
+const Version = "v0.5.0"

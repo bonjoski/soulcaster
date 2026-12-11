@@ -2,9 +2,7 @@ package wrapper
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"io"
@@ -17,10 +15,14 @@ import (
 	"time"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/google/uuid"
 )
 
-const maxSourceFileSize = 128 << 20 // 128 MiB per source file guard
+const (
+	maxSourceFileSize = 128 << 20 // 128 MiB per source file guard
+	maxBinaryFileSize = 2 << 30   // 2 GiB safety cap for compiled output binaries
+)
 
 var defaultSourceExtensions = map[string]bool{
 	".go":   true,
@@ -125,19 +127,21 @@ type Result struct {
 	Signed              bool
 	KeyID               string
 	OutputBinary        string
-	OutputDigest        string
+	OutputDigest        string // Primary CNSA 2.0 SHA-512 hex digest
+	OutputSHA256        string // External in-toto/SLSA interop SHA-256 hex digest
 	SourceFilesCaptured int
 	ExecutionDuration   time.Duration
 	ExitCode            int
 	AttestationPath     string
 }
 
-// FileRecord represents a tracked source file with metadata.
+// FileRecord represents a tracked source file with paired CNSA 2.0 SHA-512 and interop SHA-256 digests.
 type FileRecord struct {
-	Path    string
-	RelPath string
-	Digest  string
-	Size    int64
+	Path         string
+	RelPath      string
+	Digest       string // Primary SHA-512 hex digest
+	DigestSHA256 string // Interop SHA-256 hex digest
+	Size         int64
 }
 
 // Wrap runs the build command inside an isolated read-only source snapshot,
@@ -151,8 +155,8 @@ func Wrap(cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("blocked compiler argument: %w", err)
 	}
 
-	// Fail closed immediately if signing is requested without a valid Ed25519 key.
-	var signingPrivKey ed25519.PrivateKey
+	// Fail closed immediately if signing is requested without a valid ML-DSA-87 key.
+	var signingPrivKey *mldsa.PrivateKey
 	wantSign := cfg.Sign || strings.TrimSpace(cfg.SigningKey) != ""
 	if wantSign {
 		keySpec := strings.TrimSpace(cfg.SigningKey)
@@ -163,9 +167,9 @@ func Wrap(cfg Config) (*Result, error) {
 			return nil, errors.New("signing requested (--sign) but no signing key provided via --signing-key or SOULCASTER_SIGNING_KEY")
 		}
 		var err error
-		signingPrivKey, err = intoto.ParseEd25519PrivateKey(keySpec)
+		signingPrivKey, err = intoto.ParseMLDSA87PrivateKey(keySpec)
 		if err != nil {
-			return nil, fmt.Errorf("invalid Ed25519 signing key: %w", err)
+			return nil, fmt.Errorf("invalid ML-DSA-87 signing key: %w", err)
 		}
 	}
 
@@ -220,8 +224,11 @@ func Wrap(cfg Config) (*Result, error) {
 	compilerPath, lookErr := exec.LookPath(compilerExe)
 	var compilerDigest intoto.DigestSet
 	if lookErr == nil {
-		if cDigest, hErr := HashFile(compilerPath); hErr == nil {
-			compilerDigest = intoto.DigestSet{"sha256": cDigest}
+		if cDigests, hErr := HashFileDual(compilerPath); hErr == nil {
+			compilerDigest = intoto.DigestSet{
+				"sha512": cDigests.SHA512,
+				"sha256": cDigests.SHA256,
+			}
 		}
 	}
 
@@ -315,30 +322,36 @@ func Wrap(cfg Config) (*Result, error) {
 		return nil, fmt.Errorf("security violation: %w", err)
 	}
 
-	// 8. Verify and hash output binary.
+	// 8. Verify and hash output binary (dual SHA-512 + SHA-256 in a single pass).
 	if _, err := os.Stat(absOutput); err != nil {
 		return nil, fmt.Errorf("expected output binary %q not found after build: %w", absOutput, err)
 	}
-	outputSha, err := HashFile(absOutput)
+	outputDigests, err := HashBinaryDual(absOutput)
 	if err != nil {
 		return nil, fmt.Errorf("failed to hash output binary %q: %w", absOutput, err)
 	}
 
-	// 9. Construct in-toto Statement & Resource Descriptors.
+	// 9. Construct in-toto Statement & Resource Descriptors with dual SHA-512 + SHA-256 digests.
 	subject := []intoto.ResourceDescriptor{
 		{
-			Name:   filepath.Base(outputBinary),
-			URI:    "file://" + filepath.ToSlash(relOrAbs(absWorkDir, absOutput)),
-			Digest: intoto.DigestSet{"sha256": outputSha},
+			Name: filepath.Base(outputBinary),
+			URI:  "file://" + filepath.ToSlash(relOrAbs(absWorkDir, absOutput)),
+			Digest: intoto.DigestSet{
+				"sha512": outputDigests.SHA512,
+				"sha256": outputDigests.SHA256,
+			},
 		},
 	}
 
 	sourceDescriptors := make([]intoto.ResourceDescriptor, 0, len(preSources))
 	for _, src := range preSources {
 		sourceDescriptors = append(sourceDescriptors, intoto.ResourceDescriptor{
-			Name:   src.RelPath,
-			URI:    "file://" + src.RelPath,
-			Digest: intoto.DigestSet{"sha256": src.Digest},
+			Name: src.RelPath,
+			URI:  "file://" + src.RelPath,
+			Digest: intoto.DigestSet{
+				"sha512": src.Digest,
+				"sha256": src.DigestSHA256,
+			},
 			Annotations: map[string]string{
 				"sizeBytes": fmt.Sprintf("%d", src.Size),
 			},
@@ -395,7 +408,11 @@ func Wrap(cfg Config) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to sign DSSE attestation: %w", err)
 		}
-		keyID = intoto.KeyIDForPublicKey(signingPrivKey.Public().(ed25519.PublicKey))
+		vk, err := pqc.VerifyingKeyFromMLDSA87(signingPrivKey.PublicKey())
+		if err != nil {
+			return nil, fmt.Errorf("failed to derive ML-DSA-87 key ID: %w", err)
+		}
+		keyID = intoto.KeyIDForPublicKey(vk)
 	} else {
 		outBytes, err = stmt.ToJSONL()
 		if err != nil {
@@ -416,7 +433,8 @@ func Wrap(cfg Config) (*Result, error) {
 		Signed:              wantSign,
 		KeyID:               keyID,
 		OutputBinary:        absOutput,
-		OutputDigest:        outputSha,
+		OutputDigest:        outputDigests.SHA512,
+		OutputSHA256:        outputDigests.SHA256,
 		SourceFilesCaptured: len(sourceDescriptors),
 		ExecutionDuration:   execDuration,
 		ExitCode:            exitCode,
@@ -637,15 +655,16 @@ func maybeRecordFile(absRoot, path string, size int64, records *[]FileRecord) er
 	if err != nil {
 		return fmt.Errorf("failed to compute relative path for %q: %w", path, err)
 	}
-	digest, err := HashFile(path)
+	digests, err := HashFileDual(path)
 	if err != nil {
 		return err
 	}
 	*records = append(*records, FileRecord{
-		Path:    path,
-		RelPath: filepath.ToSlash(rel),
-		Digest:  digest,
-		Size:    size,
+		Path:         path,
+		RelPath:      filepath.ToSlash(rel),
+		Digest:       digests.SHA512,
+		DigestSHA256: digests.SHA256,
+		Size:         size,
 	})
 	return nil
 }
@@ -806,7 +825,7 @@ func verifySourceIntegrity(pre, post []FileRecord) error {
 		if !exists {
 			return fmt.Errorf("TOCTOU violation: source file %q deleted during build", preFile.RelPath)
 		}
-		if preFile.Digest != postFile.Digest {
+		if preFile.Digest != postFile.Digest || preFile.DigestSHA256 != postFile.DigestSHA256 {
 			return fmt.Errorf("TOCTOU violation: source file %q modified in-flight during build (pre-hash: %s, post-hash: %s)",
 				preFile.RelPath, preFile.Digest, postFile.Digest)
 		}
@@ -823,23 +842,43 @@ func IsWithinDir(rootDir, targetPath string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// HashFile computes the bounded SHA-256 hex digest of a file on disk.
-func HashFile(path string) (string, error) {
+// HashBinaryDual computes bounded paired SHA-512 and SHA-256 hex digests of a compiled binary (up to 2 GiB).
+func HashBinaryDual(path string) (pqc.DualDigests, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return pqc.DualDigests{}, err
 	}
 	defer f.Close()
 
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, maxSourceFileSize+1))
+	digests, _, err := pqc.HashReaderDual(f, maxBinaryFileSize)
+	if err != nil {
+		return pqc.DualDigests{}, fmt.Errorf("hash binary %q: %w", path, err)
+	}
+	return digests, nil
+}
+
+// HashFileDual computes bounded paired SHA-512 and SHA-256 hex digests of a source file on disk (up to 128 MiB).
+func HashFileDual(path string) (pqc.DualDigests, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return pqc.DualDigests{}, err
+	}
+	defer f.Close()
+
+	digests, _, err := pqc.HashReaderDual(f, maxSourceFileSize)
+	if err != nil {
+		return pqc.DualDigests{}, fmt.Errorf("hash file %q: %w", path, err)
+	}
+	return digests, nil
+}
+
+// HashFile computes the bounded primary SHA-512 hex digest of a file on disk.
+func HashFile(path string) (string, error) {
+	d, err := HashFileDual(path)
 	if err != nil {
 		return "", err
 	}
-	if n > maxSourceFileSize {
-		return "", fmt.Errorf("file %q exceeds %d byte hashing limit", path, maxSourceFileSize)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return d.SHA512, nil
 }
 
 func relOrAbs(base, target string) string {
@@ -850,10 +889,9 @@ func relOrAbs(base, target string) string {
 	return target
 }
 
-// GenerateSourceHash creates a SHA-256 hash of byte content.
+// GenerateSourceHash creates a primary CNSA 2.0 SHA-512 hash of byte content.
 func GenerateSourceHash(data []byte) string {
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:])
+	return pqc.SHA512Hex(data)
 }
 
 // Ensure bytes buffer implements writer

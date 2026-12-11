@@ -101,10 +101,27 @@ func TestSecondaryGateStatementValidationErrors(t *testing.T) {
 
 	// Wrong predicate type
 	stmt.Subject = []ResourceDescriptor{
-		{Name: "patch", Digest: DigestSet{"sha256": "1234"}},
+		{Name: "patch", Digest: DigestSet{"sha256": strings.Repeat("a", 64)}},
 	}
 	stmt.PredicateType = "https://invalid.org"
 	if err := stmt.Validate(); err == nil {
 		t.Errorf("Expected validation error on wrong predicateType")
+	}
+
+	// Valid SHA-512-only CNSA 2.0 subject passes validation
+	stmt.PredicateType = SecondaryVulnerabilityGatePredicateTypeV1
+	stmt.Subject = []ResourceDescriptor{
+		{Name: "patch", Digest: DigestSet{"sha512": strings.Repeat("a", 128)}},
+	}
+	if err := stmt.Validate(); err != nil {
+		t.Errorf("Expected sha512-only secondary gate statement to validate, got: %v", err)
+	}
+
+	// Malformed digest rejected fail-closed
+	stmt.Subject = []ResourceDescriptor{
+		{Name: "patch", Digest: DigestSet{"sha256": "not-valid-hex"}},
+	}
+	if err := stmt.Validate(); err == nil {
+		t.Errorf("Expected malformed sha256 digest to fail validation")
 	}
 }

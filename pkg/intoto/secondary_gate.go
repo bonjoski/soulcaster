@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 )
 
 const (
@@ -155,8 +157,8 @@ func (s *SecondaryGateStatement) Validate() error {
 		if len(subj.Digest) == 0 {
 			return fmt.Errorf("subject[%d] %q has empty digest set", i, subj.Name)
 		}
-		if _, ok := subj.Digest["sha256"]; !ok {
-			return fmt.Errorf("subject[%d] %q is missing sha256 digest", i, subj.Name)
+		if err := pqc.ValidateDigestSetFormat(subj.Digest); err != nil {
+			return fmt.Errorf("subject[%d] %q has missing or invalid sha512/sha256 digest: %w", i, subj.Name, err)
 		}
 	}
 	if s.Predicate.GateResult != GateResultPassed && s.Predicate.GateResult != GateResultFailed {

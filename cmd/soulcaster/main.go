@@ -100,8 +100,8 @@ func handleWrap(args []string) {
 	fs.StringVar(outputBinary, "o", "", "Alias for --output-binary")
 	attestationPath := fs.String("attestation", "", "Output path for the attestation (default: <binary>.intoto.jsonl)")
 	hermetic := fs.Bool("hermetic", true, "Enforce hermetic environment constraints (e.g. GOPROXY=off)")
-	sign := fs.Bool("sign", false, "Cryptographically sign attestation as an Ed25519 DSSE envelope")
-	signingKey := fs.String("signing-key", "", "Path or encoded Ed25519 private key (or SOULCASTER_SIGNING_KEY)")
+	sign := fs.Bool("sign", false, "Cryptographically sign attestation as an ML-DSA-87 DSSE envelope (CNSA 2.0)")
+	signingKey := fs.String("signing-key", "", "Path or encoded ML-DSA-87 private key (or SOULCASTER_SIGNING_KEY)")
 	showWhy := fs.Bool("why", false, "Progressive disclosure of SLSA/TOCTOU details on errors")
 
 	if err := fs.Parse(wrapFlags); err != nil {
@@ -147,7 +147,8 @@ func handleWrap(args []string) {
 
 	fmt.Printf("\n[SOULCASTER] Build wrapped successfully!\n")
 	fmt.Printf("  Target Binary:    %s\n", res.OutputBinary)
-	fmt.Printf("  Binary SHA-256:   %s\n", res.OutputDigest)
+	fmt.Printf("  Binary SHA-512:   %s\n", res.OutputDigest)
+	fmt.Printf("  Binary SHA-256:   %s\n", res.OutputSHA256)
 	fmt.Printf("  Source Files:     %d captured\n", res.SourceFilesCaptured)
 	fmt.Printf("  Duration:         %s\n", res.ExecutionDuration)
 	fmt.Printf("  Attestation File: %s\n", res.AttestationPath)
@@ -159,8 +160,9 @@ func handleVerify(args []string) {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	attestationPath := fs.String("attestation", "", "Path to in-toto SLSA attestation file")
 	verifySources := fs.Bool("verify-sources", false, "Also verify local source file hashes match attestation")
-	publicKey := fs.String("public-key", "", "Path or encoded trusted Ed25519 public key (or SOULCASTER_PUBLIC_KEY)")
+	publicKey := fs.String("public-key", "", "Path or encoded trusted ML-DSA-87 (or legacy Ed25519) public key (or SOULCASTER_PUBLIC_KEY)")
 	allowUnsignedDev := fs.Bool("allow-unsigned-dev", false, "Accept unsigned raw in-toto statements (local development only)")
+	cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy Ed25519 signatures and SHA-256-only subjects (also SOULCASTER_CNSA2_STRICT=1)")
 	showWhy := fs.Bool("why", false, "Progressive disclosure of verification failure context")
 
 	if err := fs.Parse(args); err != nil {
@@ -175,8 +177,8 @@ func handleVerify(args []string) {
 			Code:           "SOULCASTER_VERIFY_MISSING_BINARY",
 			Summary:        "Target binary path must be specified for verification",
 			RemediationCmd: "soulcaster verify --allow-unsigned-dev --attestation bin/app.intoto.jsonl bin/app",
-			WhyOneLiner:    "Soulcaster re-hashes the target binary and compares it against the recorded in-toto subject digest.",
-			DeepWhy:        "Provide the compiled binary path and either a trusted Ed25519 --public-key (for DSSE-signed attestations) or --allow-unsigned-dev for local development receipts.",
+			WhyOneLiner:    "Soulcaster re-hashes the target binary and compares paired SHA-512 + SHA-256 digests against the recorded in-toto subject.",
+			DeepWhy:        "Provide the compiled binary path and either a trusted ML-DSA-87 --public-key (for DSSE-signed attestations, with --cnsa2-strict to reject legacy Ed25519) or --allow-unsigned-dev for local development receipts.",
 			ExitCode:       1,
 		}
 		_ = ffe.Render(os.Stderr, false, *showWhy)
@@ -195,6 +197,7 @@ func handleVerify(args []string) {
 		VerifySources:    *verifySources,
 		PublicKey:        *publicKey,
 		AllowUnsignedDev: *allowUnsignedDev,
+		CNSA2Strict:      *cnsa2Strict,
 	}
 
 	res, err := verifier.Verify(opts)
@@ -208,7 +211,8 @@ func handleVerify(args []string) {
 
 	fmt.Printf("%s\n", res.Message)
 	fmt.Printf("  Binary:           %s\n", res.BinaryPath)
-	fmt.Printf("  Digest:           %s\n", res.ActualDigest)
+	fmt.Printf("  SHA-512 Digest:   %s\n", res.ActualDigest)
+	fmt.Printf("  SHA-256 Digest:   %s\n", res.ActualSHA256)
 	fmt.Printf("  Attestation:      %s\n", attest)
 	fmt.Printf("  DSSE Signed:      %t\n", res.Signed)
 	fmt.Printf("  Source Files:     %d checked\n", res.SourceFilesVerified)

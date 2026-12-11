@@ -2,8 +2,6 @@ package wrapper
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -11,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 )
 
 func TestAdversarialSignFailsClosedWithoutKey(t *testing.T) {
@@ -44,7 +43,11 @@ func TestAdversarialSignFailsClosedWithoutKey(t *testing.T) {
 }
 
 func TestAdversarialSignedDSSEWrapAndVerify(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +78,7 @@ func TestAdversarialSignedDSSEWrapAndVerify(t *testing.T) {
 		AttestationPath: attestPath,
 		Hermetic:        true,
 		Sign:            true,
-		SigningKey:      hex.EncodeToString(priv.Seed()),
+		SigningKey:      hex.EncodeToString(priv.Bytes()),
 		Stdout:          &stdout,
 		Stderr:          &stderr,
 	})
@@ -90,7 +93,10 @@ func TestAdversarialSignedDSSEWrapAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stmt, keyID, err := intoto.VerifyDSSE(raw, pub)
+	stmt, keyID, err := intoto.VerifyDSSEWithOptions(raw, intoto.VerifyDSSEOptions{
+		TrustedKeys: []pqc.VerifyingKey{pub},
+		CNSA2Strict: true,
+	})
 	if err != nil {
 		t.Fatalf("VerifyDSSE failed: %v", err)
 	}

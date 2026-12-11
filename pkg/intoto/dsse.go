@@ -1,25 +1,23 @@
 package intoto
 
 import (
-	"crypto/ed25519"
-	"crypto/sha256"
-	"crypto/x509"
+	"bufio"
+	"bytes"
+	"crypto/mldsa"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"strings"
+
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 )
 
 const (
 	// DSSEPayloadTypeInToto is the standard DSSE payload media type for in-toto statements.
 	DSSEPayloadTypeInToto = "application/vnd.in-toto+json"
 
-	maxKeyFileBytes = 64 << 10 // 64 KiB max key file size
+	maxDSSEBytes      = 32 << 20 // 32 MiB max DSSE envelope/payload size
+	maxDSSESignatures = 16       // Cap signature entries to prevent verification CPU amplification
 )
 
 // DSSESignature represents a single signature entry inside a DSSE envelope.
@@ -35,6 +33,12 @@ type DSSEEnvelope struct {
 	Signatures  []DSSESignature `json:"signatures"`
 }
 
+// VerifyDSSEOptions configures DSSE envelope verification with CNSA 2.0 strictness controls.
+type VerifyDSSEOptions struct {
+	TrustedKeys []pqc.VerifyingKey
+	CNSA2Strict bool
+}
+
 // ComputePAE constructs the DSSEv1 Pre-Authentication Encoding byte slice:
 // "DSSEv1 " + len(payloadType) + " " + payloadType + " " + len(payload) + " " + payload
 func ComputePAE(payloadType string, payload []byte) []byte {
@@ -45,20 +49,23 @@ func ComputePAE(payloadType string, payload []byte) []byte {
 	return out
 }
 
-// KeyIDForPublicKey returns a deterministic SHA-256 hex key identifier for an Ed25519 public key.
-func KeyIDForPublicKey(pub ed25519.PublicKey) string {
-	sum := sha256.Sum256(pub)
-	return hex.EncodeToString(sum[:16])
+// KeyIDForPublicKey returns a deterministic 128-bit lowercase hex SHA-512 key identifier.
+func KeyIDForPublicKey(pub pqc.VerifyingKey) string {
+	return pub.KeyID()
 }
 
-// SignStatementDSSE serializes stmt and signs it inside a DSSEv1 Ed25519 envelope,
+// SignStatementDSSE serializes stmt and signs it inside a CNSA 2.0 ML-DSA-87 DSSEv1 envelope,
 // returning both the structured envelope and newline-terminated JSONL bytes.
-func SignStatementDSSE(stmt *Statement, priv ed25519.PrivateKey) (*DSSEEnvelope, []byte, error) {
+func SignStatementDSSE(stmt *Statement, priv *mldsa.PrivateKey) (*DSSEEnvelope, []byte, error) {
 	if stmt == nil {
 		return nil, nil, errors.New("cannot sign nil statement")
 	}
-	if len(priv) != ed25519.PrivateKeySize {
-		return nil, nil, fmt.Errorf("invalid Ed25519 private key length: got %d, want %d", len(priv), ed25519.PrivateKeySize)
+	if priv == nil {
+		return nil, nil, fmt.Errorf("%w: nil ML-DSA-87 private key", pqc.ErrInvalidMLDSA87Key)
+	}
+	vk, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := stmt.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("statement validation failed before signing: %w", err)
@@ -70,15 +77,17 @@ func SignStatementDSSE(stmt *Statement, priv ed25519.PrivateKey) (*DSSEEnvelope,
 	}
 
 	pae := ComputePAE(DSSEPayloadTypeInToto, payloadBytes)
-	sig := ed25519.Sign(priv, pae)
-	pub := priv.Public().(ed25519.PublicKey)
+	sig, err := pqc.SignMLDSA87(priv, pae)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	env := &DSSEEnvelope{
 		PayloadType: DSSEPayloadTypeInToto,
 		Payload:     base64.StdEncoding.EncodeToString(payloadBytes),
 		Signatures: []DSSESignature{
 			{
-				KeyID: KeyIDForPublicKey(pub),
+				KeyID: KeyIDForPublicKey(vk),
 				Sig:   base64.StdEncoding.EncodeToString(sig),
 			},
 		},
@@ -91,15 +100,42 @@ func SignStatementDSSE(stmt *Statement, priv ed25519.PrivateKey) (*DSSEEnvelope,
 	return env, append(envJSON, '\n'), nil
 }
 
-// VerifyDSSE verifies a DSSEv1 Ed25519 signed attestation against one or more trusted public keys,
-// returning the validated in-toto Statement and the matched key ID.
-func VerifyDSSE(data []byte, trustedKeys ...ed25519.PublicKey) (*Statement, string, error) {
-	if len(trustedKeys) == 0 {
-		return nil, "", errors.New("no trusted Ed25519 public keys provided for DSSE verification")
+// VerifyDSSE verifies a DSSEv1 signed attestation against one or more trusted verifying public keys
+// (ML-DSA-87 primary, or legacy Ed25519 during non-strict migration), returning the validated
+// in-toto Statement and the matched key ID.
+func VerifyDSSE(data []byte, trustedKeys ...pqc.VerifyingKey) (*Statement, string, error) {
+	return VerifyDSSEWithOptions(data, VerifyDSSEOptions{
+		TrustedKeys: trustedKeys,
+		CNSA2Strict: pqc.IsCNSA2Strict(),
+	})
+}
+
+// VerifyDSSEWithOptions verifies a DSSEv1 signed attestation with explicit CNSA 2.0 strictness controls.
+func VerifyDSSEWithOptions(data []byte, opts VerifyDSSEOptions) (*Statement, string, error) {
+	if len(opts.TrustedKeys) == 0 {
+		return nil, "", errors.New("no trusted verifying public keys provided for DSSE verification")
+	}
+	if len(data) == 0 {
+		return nil, "", errors.New("empty DSSE attestation")
+	}
+	if len(data) > maxDSSEBytes {
+		return nil, "", fmt.Errorf("DSSE attestation exceeds maximum allowed size (%d bytes)", maxDSSEBytes)
+	}
+
+	line, err := SingleNonEmptyLine(data)
+	if err != nil {
+		return nil, "", err
+	}
+
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+	for i, k := range opts.TrustedKeys {
+		if err := k.Validate(); err != nil {
+			return nil, "", fmt.Errorf("trusted key[%d] invalid: %w", i, err)
+		}
 	}
 
 	var env DSSEEnvelope
-	if err := json.Unmarshal(data, &env); err != nil {
+	if err := json.Unmarshal(line, &env); err != nil {
 		return nil, "", fmt.Errorf("failed to unmarshal DSSE envelope: %w", err)
 	}
 
@@ -115,29 +151,37 @@ func VerifyDSSE(data []byte, trustedKeys ...ed25519.PublicKey) (*Statement, stri
 	if len(env.Signatures) == 0 {
 		return nil, "", errors.New("DSSE envelope contains zero signatures")
 	}
+	if len(env.Signatures) > maxDSSESignatures {
+		return nil, "", fmt.Errorf("DSSE envelope exceeds maximum signature count (%d)", maxDSSESignatures)
+	}
 
-	payloadBytes, err := decodeBase64Flexible(env.Payload)
+	payloadBytes, err := pqc.DecodeBase64Flexible(env.Payload)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to decode DSSE base64 payload: %w", err)
+	}
+	if len(payloadBytes) > maxDSSEBytes {
+		return nil, "", fmt.Errorf("decoded DSSE payload exceeds maximum allowed size (%d bytes)", maxDSSEBytes)
 	}
 
 	pae := ComputePAE(env.PayloadType, payloadBytes)
 
-	var matchedKeyID string
-	verified := false
+	var (
+		matchedKeyID  string
+		verified      bool
+		lastStrictErr error
+	)
 	for _, entry := range env.Signatures {
-		sigBytes, err := decodeBase64Flexible(entry.Sig)
-		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		sigBytes, err := pqc.DecodeBase64Flexible(entry.Sig)
+		if err != nil {
 			continue
 		}
-		for _, pub := range trustedKeys {
-			if len(pub) != ed25519.PublicKeySize {
-				continue
-			}
-			if ed25519.Verify(pub, pae, sigBytes) {
+		for _, pub := range opts.TrustedKeys {
+			if err := pub.Verify(pae, sigBytes, strict); err == nil {
 				verified = true
 				matchedKeyID = KeyIDForPublicKey(pub)
 				break
+			} else if errors.Is(err, pqc.ErrLegacyRejectedStrict) || errors.Is(err, pqc.ErrFIPSModuleIncompatible) {
+				lastStrictErr = err
 			}
 		}
 		if verified {
@@ -146,7 +190,10 @@ func VerifyDSSE(data []byte, trustedKeys ...ed25519.PublicKey) (*Statement, stri
 	}
 
 	if !verified {
-		return nil, "", errors.New("DSSE Ed25519 signature verification failed against trusted keys")
+		if lastStrictErr != nil {
+			return nil, "", fmt.Errorf("DSSE signature verification failed: %w", lastStrictErr)
+		}
+		return nil, "", errors.New("DSSE signature verification failed against trusted keys")
 	}
 
 	stmt, err := ParseStatement(payloadBytes)
@@ -157,122 +204,48 @@ func VerifyDSSE(data []byte, trustedKeys ...ed25519.PublicKey) (*Statement, stri
 	return stmt, matchedKeyID, nil
 }
 
-// ParseEd25519PrivateKey loads an Ed25519 private key from a file path, PEM block, hex string, or base64 string.
-func ParseEd25519PrivateKey(input string) (ed25519.PrivateKey, error) {
-	raw, err := resolveKeyMaterial(input)
-	if err != nil {
-		return nil, err
-	}
-
-	if strings.Contains(raw, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(raw))
-		if block == nil {
-			return nil, errors.New("invalid PEM block for Ed25519 private key")
+// SingleNonEmptyLine extracts the sole non-empty JSONL line from data, failing closed if empty
+// or if multiple non-empty lines are present (preventing multi-line JSONL smuggling).
+func SingleNonEmptyLine(data []byte) ([]byte, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 64*1024), maxDSSEBytes+1024)
+	var first []byte
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
 		}
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse PKCS#8 private key: %w", err)
+		if len(first) > 0 {
+			return nil, errors.New("attestation JSONL contains multiple non-empty lines (single statement required)")
 		}
-		edPriv, ok := parsed.(ed25519.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("PKCS#8 private key is %T, expected ed25519.PrivateKey", parsed)
-		}
-		return edPriv, nil
+		first = make([]byte, len(line))
+		copy(first, line)
 	}
-
-	decoded, err := decodeHexOrBase64(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode Ed25519 private key: %w", err)
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan attestation JSONL: %w", err)
 	}
-
-	switch len(decoded) {
-	case ed25519.SeedSize:
-		return ed25519.NewKeyFromSeed(decoded), nil
-	case ed25519.PrivateKeySize:
-		priv := ed25519.NewKeyFromSeed(decoded[:ed25519.SeedSize])
-		if string(priv) != string(decoded) {
-			return nil, errors.New("malformed 64-byte Ed25519 private key: public suffix mismatches seed")
-		}
-		return priv, nil
-	default:
-		return nil, fmt.Errorf("unexpected Ed25519 private key length %d (expected 32-byte seed or 64-byte private key)", len(decoded))
+	if len(first) == 0 {
+		return nil, errors.New("empty attestation JSONL")
 	}
+	return first, nil
 }
 
-// ParseEd25519PublicKey loads an Ed25519 public key from a file path, PEM block, hex string, or base64 string.
-func ParseEd25519PublicKey(input string) (ed25519.PublicKey, error) {
-	raw, err := resolveKeyMaterial(input)
-	if err != nil {
-		return nil, err
-	}
-
-	if strings.Contains(raw, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(raw))
-		if block == nil {
-			return nil, errors.New("invalid PEM block for Ed25519 public key")
-		}
-		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse PKIX public key: %w", err)
-		}
-		edPub, ok := parsed.(ed25519.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("PKIX public key is %T, expected ed25519.PublicKey", parsed)
-		}
-		return edPub, nil
-	}
-
-	decoded, err := decodeHexOrBase64(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode Ed25519 public key: %w", err)
-	}
-	if len(decoded) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("unexpected Ed25519 public key length %d (expected 32 bytes)", len(decoded))
-	}
-	return ed25519.PublicKey(decoded), nil
+// ParseMLDSA87PrivateKey loads an ML-DSA-87 private key from a file path, PEM block, or 32-byte seed.
+func ParseMLDSA87PrivateKey(input string) (*mldsa.PrivateKey, error) {
+	return pqc.ParseMLDSA87PrivateKey(input)
 }
 
-func resolveKeyMaterial(input string) (string, error) {
-	trimmed := strings.TrimSpace(input)
-	if trimmed == "" {
-		return "", errors.New("empty key material")
-	}
-	if !strings.Contains(trimmed, "\n") {
-		if info, err := os.Stat(trimmed); err == nil && !info.IsDir() {
-			f, err := os.Open(trimmed)
-			if err != nil {
-				return "", fmt.Errorf("failed to open key file %q: %w", trimmed, err)
-			}
-			defer f.Close()
-			buf, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
-			if err != nil {
-				return "", fmt.Errorf("failed to read key file %q: %w", trimmed, err)
-			}
-			if len(buf) > maxKeyFileBytes {
-				return "", fmt.Errorf("key file %q exceeds %d bytes", trimmed, maxKeyFileBytes)
-			}
-			return strings.TrimSpace(string(buf)), nil
-		}
-	}
-	return trimmed, nil
+// ParseVerifyingKey loads an ML-DSA-87 (primary) or legacy Ed25519 (transition) public key.
+func ParseVerifyingKey(input string) (pqc.VerifyingKey, error) {
+	return pqc.ParseVerifyingKey(input)
 }
 
-func decodeHexOrBase64(s string) ([]byte, error) {
-	if b, err := hex.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return decodeBase64Flexible(s)
+// EncodeMLDSA87PublicKeyPEM encodes an ML-DSA-87 public key into PKIX PEM format.
+func EncodeMLDSA87PublicKeyPEM(pub *mldsa.PublicKey) ([]byte, error) {
+	return pqc.EncodeMLDSA87PublicKeyPEM(pub)
 }
 
-func decodeBase64Flexible(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.RawURLEncoding.DecodeString(s)
+// EncodeMLDSA87PrivateKeyPEM encodes an ML-DSA-87 private key into PKCS#8 PEM format.
+func EncodeMLDSA87PrivateKeyPEM(priv *mldsa.PrivateKey) ([]byte, error) {
+	return pqc.EncodeMLDSA87PrivateKeyPEM(priv)
 }

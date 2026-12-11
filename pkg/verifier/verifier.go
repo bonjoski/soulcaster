@@ -1,7 +1,6 @@
 package verifier
 
 import (
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/bonjoski/soulcaster/pkg/wrapper"
 )
 
@@ -22,8 +22,9 @@ type Options struct {
 	WorkDir          string
 	VerifySources    bool
 	PublicKey        string
-	TrustedKeys      []ed25519.PublicKey
+	TrustedKeys      []pqc.VerifyingKey
 	AllowUnsignedDev bool
+	CNSA2Strict      bool
 }
 
 // Result describes the verification outcome.
@@ -32,8 +33,9 @@ type Result struct {
 	Signed              bool
 	VerifiedKeyID       string
 	BinaryPath          string
-	ExpectedDigest      string
-	ActualDigest        string
+	ExpectedDigest      string // Primary expected digest (SHA-512 when present, else SHA-256)
+	ActualDigest        string // Primary computed digest (SHA-512)
+	ActualSHA256        string // Computed interop SHA-256 digest
 	SourceFilesVerified int
 	HermeticMode        bool
 	SubjectName         string
@@ -41,7 +43,7 @@ type Result struct {
 }
 
 // Verify checks the cryptographic DSSE signature and hermetic integrity of the given binary
-// against its in-toto SLSA attestation.
+// against its in-toto SLSA attestation using fail-closed multi-digest AND verification.
 func Verify(opts Options) (*Result, error) {
 	if opts.AttestationPath == "" {
 		return nil, errors.New("attestation file path must be specified")
@@ -49,6 +51,8 @@ func Verify(opts Options) (*Result, error) {
 	if opts.BinaryPath == "" {
 		return nil, errors.New("target binary path must be specified")
 	}
+
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
 
 	workDir := opts.WorkDir
 	if workDir == "" {
@@ -73,7 +77,7 @@ func Verify(opts Options) (*Result, error) {
 		absBinary = filepath.Join(absWorkDir, opts.BinaryPath)
 	}
 
-	// 1. Resolve trusted Ed25519 public keys.
+	// 1. Resolve trusted verifying public keys (ML-DSA-87 primary, legacy Ed25519 in non-strict transition).
 	trustedKeys, err := collectTrustedKeys(opts)
 	if err != nil {
 		return nil, err
@@ -92,7 +96,10 @@ func Verify(opts Options) (*Result, error) {
 	var signed bool
 	var verifiedKeyID string
 	if !opts.AllowUnsignedDev || len(trustedKeys) > 0 {
-		stmt, verifiedKeyID, err = intoto.VerifyDSSE(data, trustedKeys...)
+		stmt, verifiedKeyID, err = intoto.VerifyDSSEWithOptions(data, intoto.VerifyDSSEOptions{
+			TrustedKeys: trustedKeys,
+			CNSA2Strict: strict,
+		})
 		if err != nil {
 			return &Result{
 				Passed:     false,
@@ -103,20 +110,24 @@ func Verify(opts Options) (*Result, error) {
 		}
 		signed = true
 	} else {
-		stmt, err = intoto.ParseStatement(data)
+		line, lineErr := intoto.SingleNonEmptyLine(data)
+		if lineErr != nil {
+			return nil, fmt.Errorf("attestation schema validation error: %w", lineErr)
+		}
+		stmt, err = intoto.ParseStatement(line)
 		if err != nil {
 			return nil, fmt.Errorf("attestation schema validation error: %w", err)
 		}
 	}
 
-	// 3. Hash actual binary on disk.
+	// 3. Hash actual binary on disk (dual SHA-512 + SHA-256 in one pass).
 	if _, err := os.Stat(absBinary); err != nil {
 		return nil, fmt.Errorf("target binary %q does not exist: %w", absBinary, err)
 	}
 
-	actualDigest, err := hashFile(absBinary)
+	actualDigests, err := wrapper.HashBinaryDual(absBinary)
 	if err != nil {
-		return nil, fmt.Errorf("failed to calculate binary hash: %w", err)
+		return nil, fmt.Errorf("failed to calculate binary hashes: %w", err)
 	}
 
 	// 4. Match subject in attestation.
@@ -138,45 +149,61 @@ func Verify(opts Options) (*Result, error) {
 			Signed:         signed,
 			VerifiedKeyID:  verifiedKeyID,
 			BinaryPath:     absBinary,
-			ActualDigest:   actualDigest,
+			ActualDigest:   actualDigests.SHA512,
+			ActualSHA256:   actualDigests.SHA256,
 			ExpectedDigest: "(no matching subject)",
 			Message:        fmt.Sprintf("binary %q not found in attestation subjects", binaryBaseName),
 		}, fmt.Errorf("tamper alert: binary %q is not covered by attestation subjects", binaryBaseName)
 	}
 
-	expectedSha, ok := matchedSubject.Digest["sha256"]
-	if !ok || expectedSha == "" {
-		return nil, fmt.Errorf("subject %q is missing sha256 digest in attestation", matchedSubject.Name)
+	expectedPrimary := strings.ToLower(strings.TrimSpace(matchedSubject.Digest["sha512"]))
+	if expectedPrimary == "" {
+		expectedPrimary = strings.ToLower(strings.TrimSpace(matchedSubject.Digest["sha256"]))
 	}
 
-	// 5. Verify binary digest matches.
-	if !strings.EqualFold(actualDigest, expectedSha) {
-		return &Result{
-			Passed:         false,
-			Signed:         signed,
-			VerifiedKeyID:  verifiedKeyID,
-			BinaryPath:     absBinary,
-			SubjectName:    matchedSubject.Name,
-			ExpectedDigest: expectedSha,
-			ActualDigest:   actualDigest,
-			Message: fmt.Sprintf("TAMPERED BINARY DETECTED! Computed SHA-256 (%s) does not match attestation (%s)",
-				actualDigest, expectedSha),
-		}, fmt.Errorf("verification failure: binary %q has been tampered with or modified post-attestation", binaryBaseName)
-	}
-
-	// 6. Verify source files fail-closed if requested.
-	verifiedSources := 0
-	sources := stmt.Predicate.BuildDefinition.ExternalParameters.SourceFiles
-	if opts.VerifySources {
-		if err := verifyWorkspaceSources(absWorkDir, absBinary, absAttestation, sources); err != nil {
+	// 5. Fail-closed multi-digest AND verification across ALL present subject digests (sha512 + sha256).
+	if err := pqc.VerifyDigestSet(matchedSubject.Digest, actualDigests, strict); err != nil {
+		if errors.Is(err, pqc.ErrLegacyRejectedStrict) {
 			return &Result{
 				Passed:         false,
 				Signed:         signed,
 				VerifiedKeyID:  verifiedKeyID,
 				BinaryPath:     absBinary,
 				SubjectName:    matchedSubject.Name,
-				ExpectedDigest: expectedSha,
-				ActualDigest:   actualDigest,
+				ExpectedDigest: expectedPrimary,
+				ActualDigest:   actualDigests.SHA512,
+				ActualSHA256:   actualDigests.SHA256,
+				Message:        fmt.Sprintf("CNSA 2.0 STRICT REJECTION: %v", err),
+			}, fmt.Errorf("CNSA 2.0 strict verification failure for %q: %w", binaryBaseName, err)
+		}
+		return &Result{
+			Passed:         false,
+			Signed:         signed,
+			VerifiedKeyID:  verifiedKeyID,
+			BinaryPath:     absBinary,
+			SubjectName:    matchedSubject.Name,
+			ExpectedDigest: expectedPrimary,
+			ActualDigest:   actualDigests.SHA512,
+			ActualSHA256:   actualDigests.SHA256,
+			Message: fmt.Sprintf("TAMPERED BINARY DETECTED! Multi-digest verification failed (%v)",
+				err),
+		}, fmt.Errorf("verification failure: binary %q has been tampered with or modified post-attestation: %w", binaryBaseName, err)
+	}
+
+	// 6. Verify source files fail-closed if requested.
+	verifiedSources := 0
+	sources := stmt.Predicate.BuildDefinition.ExternalParameters.SourceFiles
+	if opts.VerifySources {
+		if err := verifyWorkspaceSources(absWorkDir, absBinary, absAttestation, sources, strict); err != nil {
+			return &Result{
+				Passed:         false,
+				Signed:         signed,
+				VerifiedKeyID:  verifiedKeyID,
+				BinaryPath:     absBinary,
+				SubjectName:    matchedSubject.Name,
+				ExpectedDigest: expectedPrimary,
+				ActualDigest:   actualDigests.SHA512,
+				ActualSHA256:   actualDigests.SHA256,
 				Message:        fmt.Sprintf("SOURCE TAMPER DETECTED: %v", err),
 			}, fmt.Errorf("verification failure: %w", err)
 		}
@@ -186,7 +213,7 @@ func Verify(opts Options) (*Result, error) {
 	}
 
 	hermetic := stmt.Predicate.BuildDefinition.InternalParameters.HermeticMode
-	msg := fmt.Sprintf("[PASS]Unsigned-Dev Integrity Checked: %d source files (NOT SLSA Level 3 signed).", verifiedSources)
+	msg := fmt.Sprintf("[PASS] Unsigned-Dev Integrity Checked: %d source files (NOT SLSA Level 3 signed).", verifiedSources)
 	if signed {
 		msg = fmt.Sprintf("[PASS] Signed Attestation & Integrity Verified (key=%s): %d source files, hermetic=%t.",
 			verifiedKeyID, verifiedSources, hermetic)
@@ -198,19 +225,20 @@ func Verify(opts Options) (*Result, error) {
 		VerifiedKeyID:       verifiedKeyID,
 		BinaryPath:          absBinary,
 		SubjectName:         matchedSubject.Name,
-		ExpectedDigest:      expectedSha,
-		ActualDigest:        actualDigest,
+		ExpectedDigest:      expectedPrimary,
+		ActualDigest:        actualDigests.SHA512,
+		ActualSHA256:        actualDigests.SHA256,
 		SourceFilesVerified: verifiedSources,
 		HermeticMode:        hermetic,
 		Message:             msg,
 	}, nil
 }
 
-func collectTrustedKeys(opts Options) ([]ed25519.PublicKey, error) {
-	keys := make([]ed25519.PublicKey, 0, len(opts.TrustedKeys)+2)
+func collectTrustedKeys(opts Options) ([]pqc.VerifyingKey, error) {
+	keys := make([]pqc.VerifyingKey, 0, len(opts.TrustedKeys)+2)
 	for _, k := range opts.TrustedKeys {
-		if len(k) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("invalid trusted Ed25519 public key length %d", len(k))
+		if err := k.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid trusted verifying public key: %w", err)
 		}
 		keys = append(keys, k)
 	}
@@ -219,16 +247,16 @@ func collectTrustedKeys(opts Options) ([]ed25519.PublicKey, error) {
 		if strings.TrimSpace(spec) == "" {
 			continue
 		}
-		pub, err := intoto.ParseEd25519PublicKey(spec)
+		pub, err := intoto.ParseVerifyingKey(spec)
 		if err != nil {
-			return nil, fmt.Errorf("invalid trusted Ed25519 public key: %w", err)
+			return nil, fmt.Errorf("invalid trusted verifying public key: %w", err)
 		}
 		keys = append(keys, pub)
 	}
 	return keys, nil
 }
 
-func verifyWorkspaceSources(absWorkDir, absBinary, absAttestation string, sources []intoto.ResourceDescriptor) error {
+func verifyWorkspaceSources(absWorkDir, absBinary, absAttestation string, sources []intoto.ResourceDescriptor, strict bool) error {
 	realWorkDir, err := filepath.EvalSymlinks(absWorkDir)
 	if err != nil {
 		return fmt.Errorf("failed to resolve workspace root %q: %w", absWorkDir, err)
@@ -248,9 +276,8 @@ func verifyWorkspaceSources(absWorkDir, absBinary, absAttestation string, source
 			return fmt.Errorf("source path traversal rejected: %q escapes workspace", src.Name)
 		}
 
-		expectedSrcSha := src.Digest["sha256"]
-		if expectedSrcSha == "" {
-			return fmt.Errorf("source file %q is missing sha256 digest in attestation", src.Name)
+		if err := pqc.ValidateDigestSetFormat(src.Digest); err != nil {
+			return fmt.Errorf("source file %q has missing or invalid digest in attestation: %w", src.Name, err)
 		}
 
 		localPath := filepath.Join(absWorkDir, cleanRel)
@@ -270,12 +297,12 @@ func verifyWorkspaceSources(absWorkDir, absBinary, absAttestation string, source
 			return fmt.Errorf("symlink escape detected: source file %q resolves outside workspace", src.Name)
 		}
 
-		localDigest, err := hashFile(realLocal)
+		localDigests, err := hashFileDual(realLocal)
 		if err != nil {
 			return fmt.Errorf("failed to read source file %q: %w", localPath, err)
 		}
-		if !strings.EqualFold(localDigest, expectedSrcSha) {
-			return fmt.Errorf("source file %q has changed since build (got %s, want %s)", src.Name, localDigest, expectedSrcSha)
+		if err := pqc.VerifyDigestSet(src.Digest, localDigests, strict); err != nil {
+			return fmt.Errorf("source file %q failed multi-digest verification: %w", src.Name, err)
 		}
 		attestedSet[filepath.ToSlash(cleanRel)] = true
 	}
@@ -316,6 +343,6 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func hashFile(path string) (string, error) {
-	return wrapper.HashFile(path)
+func hashFileDual(path string) (pqc.DualDigests, error) {
+	return wrapper.HashFileDual(path)
 }

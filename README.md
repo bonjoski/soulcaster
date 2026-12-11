@@ -22,8 +22,8 @@ Existing supply-chain security tools (like SBOM generators or static binary scan
 - **Compiler Wrapping (`soulcaster wrap`)**: Transparently intercepts compiler invocations (`go build`, `make`, etc.).
 - **TOCTOU Defense**: Takes cryptographic pre-build source snapshots and re-verifies all input digests immediately post-build to detect in-flight source swapping or backdoor injections.
 - **Hermeticity Enforcement**: Blocks external network egress (`GOPROXY=off`, `GOSUMDB=off`) and records network activity indicators.
-- **in-toto v1.0 & SLSA v1.0 Compliant**: Outputs machine-verifiable attestation JSONL files matching SLSA Provenance v1 specifications.
-- **Attestation Verifier (`soulcaster verify`)**: Re-hashes output binaries and validates against recorded attestation digests, immediately rejecting tampered binaries.
+- **in-toto v1.0 & SLSA v1.0 Compliant (CNSA 2.0)**: Outputs machine-verifiable attestation JSONL files signed with **ML-DSA-87** (FIPS 204) DSSE v1 envelopes and paired **SHA-512 + SHA-256** subject/source/compiler digests.
+- **Attestation Verifier (`soulcaster verify`)**: Re-hashes output binaries and validates **every** present digest (`sha512` and `sha256`) fail-closed, supporting read-only legacy Ed25519 transition verification and `--cnsa2-strict` / `SOULCASTER_CNSA2_STRICT=1` strict CNSA 2.0 enforcement.
 
 ---
 
@@ -42,23 +42,25 @@ This compiles your application and produces:
 ### 2. Verify Binary Integrity
 
 ```bash
-soulcaster verify --attestation bin/myapp.intoto.jsonl bin/myapp
+soulcaster verify --cnsa2-strict --public-key release.pub --attestation bin/myapp.intoto.jsonl bin/myapp
 ```
 
 Output:
 ```text
-[PASS] Hermeticity Verified: 12 source files, 0 network calls, SLSA Level 3 compliant.
+[PASS] Signed Attestation & Integrity Verified (key=a1b2c3d4...): 12 source files, hermetic=true.
   Binary:           /path/to/bin/myapp
-  Digest:           821bc211ef5414a59167749507eadd68fa216ddd30e6d3117ea613b335c54e93
+  SHA-512 Digest:   cf83e1357eefb8bd...
+  SHA-256 Digest:   821bc211ef5414a5...
   Attestation:      bin/myapp.intoto.jsonl
+  DSSE Signed:      true
   Source Files:     12 checked
   Hermetic Mode:    true
 ```
 
 If the binary or any tracked source file was tampered with, verification immediately halts with non-zero exit status:
 ```text
-[FAIL] verification failure: binary "myapp" has been tampered with or modified post-attestation
-  TAMPERED BINARY DETECTED! Computed SHA-256 (46b8...) does not match attestation (821b...)
+[FAIL] verification failure: binary "myapp" has been tampered with or modified post-attestation: pqc: cryptographic digest mismatch: sha512 digest ...
+  TAMPERED BINARY DETECTED! Multi-digest verification failed (pqc: cryptographic digest mismatch: ...)
 ```
 
 ---
@@ -76,7 +78,7 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 
 ### Portable Local Receipts & Progressive Disclosure (`--why`)
 
-Generate a portable, 100% local **in-toto v1.0 / SLSA v1.0** provenance receipt (SHA-256 via `os.OpenRoot` + `O_NOFOLLOW`, local git commit/branch metadata, zero cloud calls) directly compatible with `verify-local-receipts.yml` and `paved-road-release.yml`:
+Generate a portable, 100% local **in-toto v1.0 / SLSA v1.0** provenance receipt (dual **SHA-512 + SHA-256** via `os.OpenRoot` + `O_NOFOLLOW`, local git commit/branch metadata, zero cloud calls) directly compatible with `verify-local-receipts.yml` and `paved-road-release.yml`:
 
 ```bash
 # Emit single-line JSONL receipt + calm <=3-line summary
@@ -103,7 +105,7 @@ flowchart TD
 
     subgraph Core ["Soulcaster Runtime Interceptor"]
         EnvSanitize["1. Environment & Flag Capture<br/>(Sanitizes env, enforces hermeticity)"]
-        PreSnapshot["2. Pre-Build Source Snapshot<br/>(Computes SHA-256 for all source files)"]
+        PreSnapshot["2. Pre-Build Source Snapshot<br/>(Computes SHA-512 + SHA-256 for all source files)"]
         ExecCompiler["3. Execute Compiler Toolchain<br/>(Records compiler binary digest)"]
         PostAudit["4. Post-Build TOCTOU Audit<br/>(Detects in-flight source file changes)"]
         ArtifactHash["5. Output Artifact Capture<br/>(Computes resulting binary digest)"]

@@ -1,12 +1,7 @@
 package receipt
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
+	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/bonjoski/soulcaster/pkg/ux"
 	"github.com/google/uuid"
 )
@@ -61,6 +57,7 @@ type Result struct {
 	JSONL        []byte
 	ArtifactPath string
 	OutputPath   string
+	SHA512       string
 	SHA256       string
 	ArtifactSize int64
 	GeneratedAt  time.Time
@@ -96,7 +93,7 @@ func Generate(opts Options) (*Result, error) {
 	}
 	absArtifact = filepath.Clean(absArtifact)
 
-	digestHex, sizeBytes, err := hashArtifactNoFollow(absArtifact)
+	digests, sizeBytes, err := hashArtifactNoFollow(absArtifact)
 	if err != nil {
 		return nil, err
 	}
@@ -134,9 +131,12 @@ func Generate(opts Options) (*Result, error) {
 
 	subject := []intoto.ResourceDescriptor{
 		{
-			Name:        baseName,
-			URI:         "file://" + ux.SanitizeTerminalText(relURI),
-			Digest:      intoto.DigestSet{"sha256": digestHex},
+			Name: baseName,
+			URI:  "file://" + ux.SanitizeTerminalText(relURI),
+			Digest: intoto.DigestSet{
+				"sha512": digests.SHA512,
+				"sha256": digests.SHA256,
+			},
 			Annotations: annotations,
 		},
 	}
@@ -228,7 +228,8 @@ func Generate(opts Options) (*Result, error) {
 		JSONL:        jsonl,
 		ArtifactPath: absArtifact,
 		OutputPath:   outPath,
-		SHA256:       digestHex,
+		SHA512:       digests.SHA512,
+		SHA256:       digests.SHA256,
 		ArtifactSize: sizeBytes,
 		GeneratedAt:  now,
 		Git:          gitMeta,
@@ -236,8 +237,13 @@ func Generate(opts Options) (*Result, error) {
 }
 
 // VerifyReceipt validates a local in-toto v1.0 / SLSA v1.0 receipt against an artifact on disk,
-// rejecting symlinks and failing closed on any SHA-256 digest mismatch.
+// rejecting symlinks and failing closed on any digest mismatch (multi-digest AND verification).
 func VerifyReceipt(receiptPath, artifactPath string) (*intoto.Statement, error) {
+	return VerifyReceiptWithOptions(receiptPath, artifactPath, pqc.IsCNSA2Strict())
+}
+
+// VerifyReceiptWithOptions validates a local receipt with explicit CNSA 2.0 strictness controls.
+func VerifyReceiptWithOptions(receiptPath, artifactPath string, cnsa2Strict bool) (*intoto.Statement, error) {
 	if strings.TrimSpace(receiptPath) == "" || strings.TrimSpace(artifactPath) == "" {
 		return nil, errors.New("receipt path and artifact path are required")
 	}
@@ -247,88 +253,89 @@ func VerifyReceipt(receiptPath, artifactPath string) (*intoto.Statement, error) 
 		return nil, fmt.Errorf("failed to read receipt %q: %w", receiptPath, err)
 	}
 
-	lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
-	if len(lines) == 0 || len(bytes.TrimSpace(lines[0])) == 0 {
-		return nil, errors.New("empty provenance receipt")
+	ln, err := intoto.SingleNonEmptyLine(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid provenance receipt: %w", err)
 	}
 
 	var stmt *intoto.Statement
-	for _, ln := range lines {
-		ln = bytes.TrimSpace(ln)
-		if len(ln) == 0 {
-			continue
+	// Support either DSSE envelope or raw in-toto statement (matching verify-local-receipts.yml)
+	var env struct {
+		PayloadType string `json:"payloadType"`
+		Payload     string `json:"payload"`
+	}
+	if json.Unmarshal(ln, &env) == nil && env.Payload != "" && env.PayloadType != "" {
+		decoded, dErr := pqc.DecodeBase64Flexible(env.Payload)
+		if dErr != nil {
+			return nil, fmt.Errorf("failed to decode DSSE payload: %w", dErr)
 		}
-		// Support either DSSE envelope or raw in-toto statement (matching verify-local-receipts.yml)
-		var env struct {
-			PayloadType string `json:"payloadType"`
-			Payload     string `json:"payload"`
+		if len(decoded) > maxReceiptBytes {
+			return nil, fmt.Errorf("decoded DSSE payload exceeds maximum allowed size (%d bytes)", maxReceiptBytes)
 		}
-		if json.Unmarshal(ln, &env) == nil && env.Payload != "" && env.PayloadType != "" {
-			decoded, dErr := base64.StdEncoding.DecodeString(env.Payload)
-			if dErr != nil {
-				return nil, fmt.Errorf("failed to decode DSSE payload: %w", dErr)
-			}
-			stmt, err = intoto.ParseStatement(decoded)
-		} else {
-			stmt, err = intoto.ParseStatement(ln)
-		}
-		if err != nil {
-			return nil, err
-		}
-		break
+		stmt, err = intoto.ParseStatement(decoded)
+	} else {
+		stmt, err = intoto.ParseStatement(ln)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if stmt == nil {
 		return nil, errors.New("no valid in-toto statement found in receipt")
 	}
 
-	actualDigest, _, err := hashArtifactNoFollow(artifactPath)
+	actualDigests, _, err := hashArtifactNoFollow(artifactPath)
 	if err != nil {
 		return nil, err
 	}
 
+	strict := cnsa2Strict || pqc.IsCNSA2Strict()
 	matched := false
-	var expectedDigest string
-	for _, subj := range stmt.Subject {
-		exp := strings.ToLower(strings.TrimSpace(subj.Digest["sha256"]))
-		if exp == "" {
+	legacyStrictRejected := false
+	for i, subj := range stmt.Subject {
+		vErr := pqc.VerifyDigestSet(subj.Digest, actualDigests, strict)
+		if vErr == nil {
+			matched = true
 			continue
 		}
-		if expectedDigest == "" {
-			expectedDigest = exp
+		if errors.Is(vErr, pqc.ErrLegacyRejectedStrict) {
+			legacyStrictRejected = true
+			continue
 		}
-		if len(exp) == len(actualDigest) && subtle.ConstantTimeCompare([]byte(exp), []byte(actualDigest)) == 1 {
-			matched = true
-			break
+		if pqc.MatchesAnyDigest(subj.Digest, actualDigests) {
+			return nil, fmt.Errorf("%w: subject[%d] %q failed multi-digest verification: %v", ErrDigestMismatch, i, subj.Name, vErr)
 		}
 	}
 
 	if !matched {
-		return nil, fmt.Errorf("%w: artifact sha256 %s does not match receipt sha256 %s",
-			ErrDigestMismatch, actualDigest, expectedDigest)
+		if legacyStrictRejected {
+			return nil, fmt.Errorf("%w: receipt requires sha512 subject digest in CNSA 2.0 strict mode", pqc.ErrLegacyRejectedStrict)
+		}
+		return nil, fmt.Errorf("%w: artifact digests (sha512=%s sha256=%s) do not match receipt subject",
+			ErrDigestMismatch, actualDigests.SHA512, actualDigests.SHA256)
 	}
 
 	return stmt, nil
 }
 
-// hashArtifactNoFollow computes the SHA-256 digest of a regular file using os.OpenRoot + O_NOFOLLOW
-// and Lstat/Fstat inode verification so symlink swaps fail closed.
-func hashArtifactNoFollow(path string) (string, int64, error) {
+// hashArtifactNoFollow computes paired SHA-512 and SHA-256 digests of a regular file using
+// os.OpenRoot + O_NOFOLLOW and Lstat/Fstat inode verification so symlink swaps fail closed.
+func hashArtifactNoFollow(path string) (pqc.DualDigests, int64, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to resolve artifact path: %w", err)
+		return pqc.DualDigests{}, 0, fmt.Errorf("failed to resolve artifact path: %w", err)
 	}
 	absPath = filepath.Clean(absPath)
 
 	// Pre-check Lstat on target path to give an explicit symlink error even before opening root.
 	linfo, err := os.Lstat(absPath)
 	if err != nil {
-		return "", 0, fmt.Errorf("artifact not accessible: %w", err)
+		return pqc.DualDigests{}, 0, fmt.Errorf("artifact not accessible: %w", err)
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return "", 0, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, filepath.Base(absPath))
+		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, filepath.Base(absPath))
 	}
 	if !linfo.Mode().IsRegular() {
-		return "", 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, filepath.Base(absPath))
+		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, filepath.Base(absPath))
 	}
 
 	parentDir := filepath.Dir(absPath)
@@ -336,51 +343,47 @@ func hashArtifactNoFollow(path string) (string, int64, error) {
 
 	root, err := os.OpenRoot(parentDir)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to open artifact root directory: %w", err)
+		return pqc.DualDigests{}, 0, fmt.Errorf("failed to open artifact root directory: %w", err)
 	}
 	defer root.Close()
 
 	rootLinfo, err := root.Lstat(baseName)
 	if err != nil {
-		return "", 0, fmt.Errorf("artifact stat failed inside root: %w", err)
+		return pqc.DualDigests{}, 0, fmt.Errorf("artifact stat failed inside root: %w", err)
 	}
 	if rootLinfo.Mode()&os.ModeSymlink != 0 {
-		return "", 0, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, baseName)
+		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, baseName)
 	}
 	if !rootLinfo.Mode().IsRegular() {
-		return "", 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, baseName)
+		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, baseName)
 	}
 
 	f, err := openRegularNoFollow(root, baseName)
 	if err != nil {
 		if isSymlinkOpenErr(err) {
-			return "", 0, fmt.Errorf("%w: %q refused by O_NOFOLLOW", ErrSymlinkArtifact, baseName)
+			return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q refused by O_NOFOLLOW", ErrSymlinkArtifact, baseName)
 		}
-		return "", 0, fmt.Errorf("failed to open artifact: %w", err)
+		return pqc.DualDigests{}, 0, fmt.Errorf("failed to open artifact: %w", err)
 	}
 	defer f.Close()
 
 	finfo, err := f.Stat()
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to fstat opened artifact: %w", err)
+		return pqc.DualDigests{}, 0, fmt.Errorf("failed to fstat opened artifact: %w", err)
 	}
 	if !finfo.Mode().IsRegular() {
-		return "", 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, baseName)
+		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, baseName)
 	}
 	if !os.SameFile(rootLinfo, finfo) {
-		return "", 0, fmt.Errorf("%w: file identity changed between lstat and open (TOCTOU)", ErrSymlinkArtifact)
+		return pqc.DualDigests{}, 0, fmt.Errorf("%w: file identity changed between lstat and open (TOCTOU)", ErrSymlinkArtifact)
 	}
 
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(f, maxArtifactBytes+1))
+	digests, n, err := pqc.HashReaderDual(f, maxArtifactBytes)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to hash artifact: %w", err)
-	}
-	if n > maxArtifactBytes {
-		return "", 0, fmt.Errorf("artifact exceeds maximum supported size (%d bytes)", maxArtifactBytes)
+		return pqc.DualDigests{}, n, fmt.Errorf("failed to hash artifact: %w", err)
 	}
 
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	return digests, n, nil
 }
 
 func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
