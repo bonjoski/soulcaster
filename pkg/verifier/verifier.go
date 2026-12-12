@@ -38,6 +38,7 @@ type Result struct {
 	ActualSHA256        string // Computed interop SHA-256 digest
 	SourceFilesVerified int
 	HermeticMode        bool
+	HermeticityTier     string
 	SubjectName         string
 	Message             string
 }
@@ -213,10 +214,11 @@ func Verify(opts Options) (*Result, error) {
 	}
 
 	hermetic := stmt.Predicate.BuildDefinition.InternalParameters.HermeticMode
-	msg := fmt.Sprintf("[PASS] Unsigned-Dev Integrity Checked: %d source files (NOT SLSA Level 3 signed).", verifiedSources)
+	hermeticityTier := intoto.InferHermeticityTier(stmt.Predicate.BuildDefinition.InternalParameters)
+	msg := fmt.Sprintf("[PASS] Unsigned-Dev Integrity Checked: %d source files, hermeticity_tier=%s (NOT SLSA Level 3 signed).", verifiedSources, hermeticityTier)
 	if signed {
-		msg = fmt.Sprintf("[PASS] Signed Attestation & Integrity Verified (key=%s): %d source files, hermetic=%t.",
-			verifiedKeyID, verifiedSources, hermetic)
+		msg = fmt.Sprintf("[PASS] Signed Attestation & Integrity Verified (key=%s): %d source files, hermetic=%t, hermeticity_tier=%s.",
+			verifiedKeyID, verifiedSources, hermetic, hermeticityTier)
 	}
 
 	return &Result{
@@ -230,6 +232,7 @@ func Verify(opts Options) (*Result, error) {
 		ActualSHA256:        actualDigests.SHA256,
 		SourceFilesVerified: verifiedSources,
 		HermeticMode:        hermetic,
+		HermeticityTier:     hermeticityTier,
 		Message:             msg,
 	}, nil
 }

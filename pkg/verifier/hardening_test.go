@@ -116,19 +116,19 @@ func buildSyntheticELF(execStack bool, hasCanary bool, hasFullRELRO bool, hasPar
 	// ELF Header
 	var elfHdr bytes.Buffer
 	elfHdr.WriteString("\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(2))                 // e_type = ET_EXEC
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(62))                // e_machine = EM_X86_64
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint32(1))                 // e_version
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint64(0x400000))          // e_entry
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint64(phOffset))          // e_phoff
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint64(shOffset))          // e_shoff
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint32(0))                 // e_flags
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(ehSize))            // e_ehsize
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(phentSize))         // e_phentsize
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(phCount))           // e_phnum
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(shentSize))         // e_shentsize
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(shCount))           // e_shnum
-	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(1))                 // e_shstrndx
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(2))         // e_type = ET_EXEC
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(62))        // e_machine = EM_X86_64
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint32(1))         // e_version
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint64(0x400000))  // e_entry
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint64(phOffset))  // e_phoff
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint64(shOffset))  // e_shoff
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint32(0))         // e_flags
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(ehSize))    // e_ehsize
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(phentSize)) // e_phentsize
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(phCount))   // e_phnum
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(shentSize)) // e_shentsize
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(shCount))   // e_shnum
+	_ = binary.Write(&elfHdr, binary.LittleEndian, uint16(1))         // e_shstrndx
 
 	// Section headers:
 	var shsBuf bytes.Buffer

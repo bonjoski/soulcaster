@@ -40,17 +40,17 @@ type VariantDiagnosticProof struct {
 
 // VariantGatePredicate defines the in-toto v1.0 predicate for the variant hunting gate.
 type VariantGatePredicate struct {
-	GateResult               string                   `json:"gateResult"`
-	PolicyVersion            string                   `json:"policyVersion"`
-	EvaluatedAt              time.Time                `json:"evaluatedAt"`
-	PatchFile                string                   `json:"patchFile,omitempty"`
-	PatchDigest              string                   `json:"patchDigest,omitempty"`
-	TargetBinary             string                   `json:"targetBinary,omitempty"`
-	TargetBinaryDigest       string                   `json:"targetBinaryDigest,omitempty"`
-	Summary                  VariantGateSummary       `json:"summary"`
-	Diagnostics              []VariantDiagnosticProof `json:"diagnostics,omitempty"`
-	Builder                  Builder                  `json:"builder"`
-	Metadata                 BuildMetadata            `json:"metadata"`
+	GateResult         string                   `json:"gateResult"`
+	PolicyVersion      string                   `json:"policyVersion"`
+	EvaluatedAt        time.Time                `json:"evaluatedAt"`
+	PatchFile          string                   `json:"patchFile,omitempty"`
+	PatchDigest        string                   `json:"patchDigest,omitempty"`
+	TargetBinary       string                   `json:"targetBinary,omitempty"`
+	TargetBinaryDigest string                   `json:"targetBinaryDigest,omitempty"`
+	Summary            VariantGateSummary       `json:"summary"`
+	Diagnostics        []VariantDiagnosticProof `json:"diagnostics,omitempty"`
+	Builder            Builder                  `json:"builder"`
+	Metadata           BuildMetadata            `json:"metadata"`
 }
 
 // VariantGateStatement represents an in-toto v1.0 Statement envelope for the variant gate.

@@ -133,6 +133,7 @@ type Result struct {
 	ExecutionDuration   time.Duration
 	ExitCode            int
 	AttestationPath     string
+	HermeticityTier     string
 }
 
 // FileRecord represents a tracked source file with paired CNSA 2.0 SHA-512 and interop SHA-256 digests.
@@ -360,11 +361,14 @@ func Wrap(cfg Config) (*Result, error) {
 
 	socketsDetected := "unverified"
 	networkIsolation := "none"
+	hermeticityTier := intoto.HermeticityTierUnisolated
 	if cfg.NetworkIsolated {
 		socketsDetected = "0"
 		networkIsolation = "sandbox-enforced"
+		hermeticityTier = intoto.HermeticityTierNetnsIsolated
 	} else if cfg.Hermetic {
 		networkIsolation = "hermetic-env"
+		hermeticityTier = intoto.HermeticityTierGoEnvOnly
 	}
 
 	byproducts := []intoto.ResourceDescriptor{
@@ -374,6 +378,7 @@ func Wrap(cfg Config) (*Result, error) {
 				"externalSocketsDetected": socketsDetected,
 				"networkIsolation":        networkIsolation,
 				"hermeticMode":            fmt.Sprintf("%t", cfg.Hermetic),
+				"hermeticityTier":         hermeticityTier,
 				"toctouIntegrityVerified": "true",
 			},
 		},
@@ -385,6 +390,7 @@ func Wrap(cfg Config) (*Result, error) {
 		CompilerPath:      compilerPath,
 		CompilerDigest:    compilerDigest,
 		HermeticMode:      cfg.Hermetic,
+		HermeticityTier:   hermeticityTier,
 	}
 
 	stmt := intoto.NewStatement(
@@ -420,10 +426,7 @@ func Wrap(cfg Config) (*Result, error) {
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(attestationPath), 0755); err != nil {
-		return nil, fmt.Errorf("failed to create attestation directory: %w", err)
-	}
-	if err := os.WriteFile(attestationPath, outBytes, 0600); err != nil {
+	if err := writeFileAtomic(attestationPath, outBytes, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write attestation to %q: %w", attestationPath, err)
 	}
 
@@ -439,7 +442,68 @@ func Wrap(cfg Config) (*Result, error) {
 		ExecutionDuration:   execDuration,
 		ExitCode:            exitCode,
 		AttestationPath:     attestationPath,
+		HermeticityTier:     hermeticityTier,
 	}, nil
+}
+
+// writeFileAtomic refuses symlink targets and publishes data atomically via an
+// os.OpenRoot-confined sibling temp file + fsync + root.Rename so N=8 concurrent
+// builds never observe partial JSONL and symlink swaps fail closed.
+func writeFileAtomic(destPath string, data []byte, perm os.FileMode) error {
+	parent := filepath.Dir(destPath)
+	base := filepath.Base(destPath)
+	if base == "" || base == "." || base == ".." {
+		return fmt.Errorf("invalid attestation file name %q", destPath)
+	}
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return fmt.Errorf("failed to create attestation directory: %w", err)
+	}
+
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return fmt.Errorf("open attestation directory root %q: %w", parent, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if fi, err := root.Lstat(base); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked attestation target %q", destPath)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("attestation target %q is a directory", destPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	tmpName := ".soulcaster-attest-" + uuid.New().String() + ".tmp"
+	tmp, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return fmt.Errorf("create temp attestation file: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpName, base); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func validateCompilerArgs(cmd []string) error {

@@ -19,7 +19,7 @@ func runReceipt(args []string, stdout, stderr io.Writer) int {
 	artifactPath := fs.String("artifact", "", "Path to the built artifact to attest")
 	outPath := fs.String("out", "", "Output path for in-toto v1.0 / SLSA v1.0 JSONL receipt")
 	fs.StringVar(outPath, "o", "", "Alias for --out")
-	asJSON := fs.Bool("json", false, "Emit in-toto / SLSA v1.0 receipt JSON (or FixForwardError JSON) directly to stdout/stderr")
+	asJSON := fs.Bool("json", defaultJSONOutput(), "Emit in-toto / SLSA v1.0 receipt JSON (or FixForwardError JSON) directly to stdout/stderr")
 	showWhy := fs.Bool("why", false, "Show progressive-disclosure explanation of local SLSA v1.0 receipts")
 	showHelp := fs.Bool("help", false, "Show usage for soulcaster receipt")
 	fs.BoolVar(showHelp, "h", false, "Alias for --help")
@@ -32,10 +32,11 @@ func runReceipt(args []string, stdout, stderr io.Writer) int {
 			RemediationCmd: "soulcaster receipt --artifact dist/app --out receipts/provenance.intoto.jsonl",
 			WhyOneLiner:    "Supported flags: --artifact <path>, --out <path>, --json, --why.",
 			DeepWhy:        "Run `soulcaster receipt --help` or `soulcaster explain receipt --why` to inspect local provenance receipt options.",
-			ExitCode:       1,
+			ExitCode:       ux.ExitUsageErr,
+			ExplainTopic:   "receipt",
 		}
-		_ = ffe.Render(stderr, *asJSON, *showWhy)
-		return 1
+		_ = ffe.Render(stderr, resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
+		return ux.ExitUsageErr
 	}
 
 	if *showHelp {

@@ -142,3 +142,146 @@ func TestSoulcasterReceiptCLI_EndToEndAndErrors(t *testing.T) {
 		t.Fatalf("unexpected code: %+v", missingFFE)
 	}
 }
+
+func TestSoulcasterCLI_HelpStdoutUnknownFlagsAndVersion(t *testing.T) {
+	helpCases := [][]string{
+		{"--help"},
+		{"wrap", "--help"},
+		{"run", "--help"},
+		{"verify", "--help"},
+		{"verify-patch", "--help"},
+		{"verify-variant", "--help"},
+		{"receipt", "--help"},
+		{"policy", "--help"},
+		{"policy", "manifest", "--help"},
+		{"policy", "validate", "--help"},
+		{"explain", "--help"},
+		{"version", "--help"},
+	}
+	for _, args := range helpCases {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(args, nil, &stdout, &stderr)
+		if code != ux.ExitOK {
+			t.Fatalf("args %v exit=%d, want 0 (stderr=%q)", args, code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("args %v wrote to stderr: %q", args, stderr.String())
+		}
+		if strings.TrimSpace(stdout.String()) == "" {
+			t.Fatalf("args %v produced empty stdout", args)
+		}
+	}
+
+	t.Run("root unknown flag honors SOULCASTER_OUTPUT=json", func(t *testing.T) {
+		t.Setenv("SOULCASTER_OUTPUT", "json")
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"--bogus-flag"}, nil, &stdout, &stderr)
+		if code != ux.ExitUsageErr || stdout.Len() != 0 {
+			t.Fatalf("expected ExitUsageErr with empty stdout, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+		}
+		var ffe ux.FixForwardError
+		if err := json.Unmarshal(stderr.Bytes(), &ffe); err != nil {
+			t.Fatalf("expected JSON FixForwardError, got err=%v body=%q", err, stderr.String())
+		}
+		if ffe.Code != "SOULCASTER_UNKNOWN_FLAG" {
+			t.Fatalf("code = %q, want SOULCASTER_UNKNOWN_FLAG", ffe.Code)
+		}
+	})
+
+	t.Run("last-wins --json=false overrides SOULCASTER_OUTPUT=json", func(t *testing.T) {
+		t.Setenv("SOULCASTER_OUTPUT", "json")
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{"--bogus-flag", "--json=false"}, nil, &stdout, &stderr)
+		if code != ux.ExitUsageErr || strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
+			t.Fatalf("expected plain text error with --json=false, got code=%d err=%q", code, stderr.String())
+		}
+	})
+
+	t.Run("version --json and -q", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runCLI([]string{"version", "--json"}, nil, &stdout, &stderr); code != ux.ExitOK {
+			t.Fatalf("version --json exit=%d err=%q", code, stderr.String())
+		}
+		var out map[string]string
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("version json: %v", err)
+		}
+		for _, k := range []string{"tool", "version", "commit", "go_version", "os_arch"} {
+			if strings.TrimSpace(out[k]) == "" {
+				t.Fatalf("version --json missing %q: %v", k, out)
+			}
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"version", "-q"}, nil, &stdout, &stderr); code != ux.ExitOK {
+			t.Fatalf("version -q exit=%d err=%q", code, stderr.String())
+		}
+		if !strings.HasPrefix(strings.TrimSpace(stdout.String()), "v") {
+			t.Fatalf("unexpected version -q output: %q", stdout.String())
+		}
+	})
+}
+
+func TestSoulcasterCLI_WrapVerifyJSONHermeticityTierAndExit10(t *testing.T) {
+	workDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main(){}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath := filepath.Join(workDir, "app.bin")
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"wrap", "--json", "-o", binPath, "--", "/bin/sh", "-c", "printf 'binary-v1' > " + binPath}, nil, &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("wrap --json exit=%d stderr=%q", code, stderr.String())
+	}
+	var wrapOut map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &wrapOut); err != nil {
+		t.Fatalf("wrap --json invalid JSON: %v (%q)", err, stdout.String())
+	}
+	if wrapOut["hermeticity_tier"] != intoto.HermeticityTierGoEnvOnly {
+		t.Fatalf("hermeticity_tier = %v, want %s", wrapOut["hermeticity_tier"], intoto.HermeticityTierGoEnvOnly)
+	}
+
+	// Verify --allow-unsigned-dev --json
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"verify", "--allow-unsigned-dev", "--json", binPath}, nil, &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("verify --json exit=%d stderr=%q", code, stderr.String())
+	}
+	var verOut map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &verOut); err != nil {
+		t.Fatalf("verify --json invalid JSON: %v (%q)", err, stdout.String())
+	}
+	if verOut["hermeticity_tier"] != intoto.HermeticityTierGoEnvOnly || verOut["passed"] != true {
+		t.Fatalf("unexpected verify --json output: %+v", verOut)
+	}
+
+	// Tamper binary -> verify must exit 10 (ExitPolicyDeny) with FixForwardError JSON.
+	if err := os.WriteFile(binPath, []byte("tampered-v2"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"verify", "--allow-unsigned-dev", "--json", binPath}, nil, &stdout, &stderr)
+	if code != ux.ExitPolicyDeny {
+		t.Fatalf("tampered verify exit=%d, want %d (stderr=%q)", code, ux.ExitPolicyDeny, stderr.String())
+	}
+	var ffe ux.FixForwardError
+	if err := json.Unmarshal(stderr.Bytes(), &ffe); err != nil {
+		t.Fatalf("tampered verify stderr not JSON: %v (%q)", err, stderr.String())
+	}
+	if ffe.Code != "SOULCASTER_VERIFY_FAILED" {
+		t.Fatalf("code = %q, want SOULCASTER_VERIFY_FAILED", ffe.Code)
+	}
+}

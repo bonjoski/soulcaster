@@ -9,23 +9,31 @@ import (
 )
 
 func runExplain(args []string, stdout, stderr io.Writer) int {
-	asJSON := false
+	asJSON := defaultJSONOutput()
 	showWhy := false
 	topic := "receipt"
+	topicSet := false
 
 	for _, a := range args {
-		switch a {
-		case "--json":
+		switch {
+		case a == "--json" || a == "-json":
 			asJSON = true
-		case "--why":
+		case strings.HasPrefix(a, "--json="):
+			v := strings.TrimPrefix(a, "--json=")
+			asJSON = !strings.EqualFold(v, "false") && v != "0"
+		case a == "--why":
 			showWhy = true
-		case "-h", "--help", "help":
+		case isHelpArg(a):
 			_, _ = fmt.Fprintln(stdout, "Usage: soulcaster explain [receipt|slsa|toctou|verify-patch] [--why] [--json]")
-			return 0
+			return ux.ExitOK
+		case strings.HasPrefix(a, "-"):
+			return renderUsageErr(stderr, "SOULCASTER_EXPLAIN_FLAGS", fmt.Sprintf("unknown flag %q", a), "soulcaster explain --help", resolveJSONFlag(args, defaultJSONOutput()), showWhy)
 		default:
-			if !strings.HasPrefix(a, "-") {
-				topic = strings.ToLower(strings.TrimSpace(a))
+			if topicSet {
+				return renderUsageErr(stderr, "SOULCASTER_EXPLAIN_ARGS", fmt.Sprintf("unexpected extra argument %q", a), "soulcaster explain [receipt|slsa|toctou|verify-patch]", asJSON, showWhy)
 			}
+			topic = strings.ToLower(strings.TrimSpace(a))
+			topicSet = true
 		}
 	}
 

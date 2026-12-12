@@ -19,13 +19,19 @@ func runPolicyIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Usage: soulcaster policy <manifest|validate> [--json|--stdin]")
 		return 2
 	}
+	if isHelpArg(args[0]) {
+		fmt.Fprintln(stdout, "Usage: soulcaster policy <manifest|validate> [--json|--stdin]")
+		return 0
+	}
 	switch args[0] {
 	case "manifest":
 		fs := flag.NewFlagSet("soulcaster policy manifest", flag.ContinueOnError)
-		fs.SetOutput(stderr)
 		_ = fs.Bool("json", true, "Emit PPMS v1 manifest JSON")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
+		if code, ok := parseSoulcasterFlags(fs, args[1:], stdout, stderr, "Usage: soulcaster policy manifest [--json]", "SOULCASTER_POLICY_FLAGS", "soulcaster policy manifest --json"); !ok {
+			return code
+		}
+		if fs.NArg() > 0 {
+			return renderUsageErr(stderr, "SOULCASTER_POLICY_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "soulcaster policy manifest --json", resolveJSONFlag(args[1:], defaultJSONOutput()), false)
 		}
 		raw := epvp.ManifestBytes()
 		_, _ = stdout.Write(raw)
@@ -35,10 +41,9 @@ func runPolicyIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	case "validate":
 		fs := flag.NewFlagSet("soulcaster policy validate", flag.ContinueOnError)
-		fs.SetOutput(stderr)
 		useStdin := fs.Bool("stdin", false, "Read EPVP v1 JSON envelope from stdin (required)")
-		if err := fs.Parse(args[1:]); err != nil {
-			return 2
+		if code, ok := parseSoulcasterFlags(fs, args[1:], stdout, stderr, "Usage: soulcaster policy validate --stdin", "SOULCASTER_POLICY_FLAGS", "soulcaster policy validate --stdin"); !ok {
+			return code
 		}
 		if !*useStdin || fs.NArg() > 0 {
 			fmt.Fprintln(stderr, "Error: soulcaster policy validate requires --stdin with no positional arguments")

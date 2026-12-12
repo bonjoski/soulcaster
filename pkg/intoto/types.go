@@ -17,6 +17,11 @@ const (
 	SoulcasterBuildTypeV1 = "https://bonjoski.github.io/soulcaster/build/v1"
 	// SoulcasterBuilderID is the builder identifier.
 	SoulcasterBuilderID = "https://github.com/bonjoski/soulcaster"
+
+	// Granular hermeticity tiers describing actual build isolation strength.
+	HermeticityTierNetnsIsolated = "netns_isolated"
+	HermeticityTierGoEnvOnly     = "go_env_only"
+	HermeticityTierUnisolated    = "unisolated"
 )
 
 // DigestSet maps cryptographic algorithm names to hexadecimal lowercase digests.
@@ -67,6 +72,20 @@ type InternalParameters struct {
 	CompilerPath      string    `json:"compilerPath,omitempty"`
 	CompilerDigest    DigestSet `json:"compilerDigest,omitempty"`
 	HermeticMode      bool      `json:"hermeticMode"`
+	HermeticityTier   string    `json:"hermeticityTier,omitempty"`
+}
+
+// InferHermeticityTier returns the explicit HermeticityTier if recorded, otherwise
+// derives a truthful fallback from legacy HermeticMode attestations.
+func InferHermeticityTier(ip InternalParameters) string {
+	switch ip.HermeticityTier {
+	case HermeticityTierNetnsIsolated, HermeticityTierGoEnvOnly, HermeticityTierUnisolated:
+		return ip.HermeticityTier
+	}
+	if ip.HermeticMode {
+		return HermeticityTierGoEnvOnly
+	}
+	return HermeticityTierUnisolated
 }
 
 // RunDetails holds execution-specific builder metadata.
