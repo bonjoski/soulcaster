@@ -3,7 +3,6 @@ package verifier
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,8 +16,10 @@ const maxAttestationBytes = 32 << 20 // 32 MiB max attestation file size
 
 // Options specifies inputs for attestation verification.
 type Options struct {
-	AttestationPath  string
-	BinaryPath       string
+	AttestationPath      string
+	AttestationFromStdin bool   // True when reading attestation from stdin ('-'); fails closed if AttestationData is empty
+	AttestationData      []byte // Optional raw attestation bytes (e.g. from stdin '-')
+	BinaryPath           string
 	WorkDir          string
 	VerifySources    bool
 	PublicKey        string
@@ -31,6 +32,7 @@ type Options struct {
 type Result struct {
 	Passed              bool
 	Signed              bool
+	KeyAlgorithm        string
 	VerifiedKeyID       string
 	BinaryPath          string
 	ExpectedDigest      string // Primary expected digest (SHA-512 when present, else SHA-256)
@@ -46,7 +48,7 @@ type Result struct {
 // Verify checks the cryptographic DSSE signature and hermetic integrity of the given binary
 // against its in-toto SLSA attestation using fail-closed multi-digest AND verification.
 func Verify(opts Options) (*Result, error) {
-	if opts.AttestationPath == "" {
+	if opts.AttestationPath == "" && len(opts.AttestationData) == 0 {
 		return nil, errors.New("attestation file path must be specified")
 	}
 	if opts.BinaryPath == "" {
@@ -69,7 +71,7 @@ func Verify(opts Options) (*Result, error) {
 	}
 
 	absAttestation := opts.AttestationPath
-	if !filepath.IsAbs(absAttestation) {
+	if absAttestation != "" && absAttestation != "-" && !filepath.IsAbs(absAttestation) {
 		absAttestation = filepath.Join(absWorkDir, opts.AttestationPath)
 	}
 
@@ -88,14 +90,31 @@ func Verify(opts Options) (*Result, error) {
 	}
 
 	// 2. Read bounded attestation payload and verify DSSE signature (unless explicit dev mode).
-	data, err := readBoundedFile(absAttestation, maxAttestationBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read attestation file %q: %w", absAttestation, err)
+	var data []byte
+	if opts.AttestationFromStdin {
+		if len(opts.AttestationData) == 0 {
+			return nil, errors.New("empty attestation payload from stdin ('-')")
+		}
+		if int64(len(opts.AttestationData)) > maxAttestationBytes {
+			return nil, fmt.Errorf("attestation stream exceeds maximum allowed size (%d bytes)", maxAttestationBytes)
+		}
+		data = opts.AttestationData
+	} else if len(opts.AttestationData) > 0 {
+		if int64(len(opts.AttestationData)) > maxAttestationBytes {
+			return nil, fmt.Errorf("attestation stream exceeds maximum allowed size (%d bytes)", maxAttestationBytes)
+		}
+		data = opts.AttestationData
+	} else {
+		data, err = pqc.ReadRegularNoFollow(absAttestation, maxAttestationBytes)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read attestation file %q: %w", absAttestation, err)
+		}
 	}
 
 	var stmt *intoto.Statement
 	var signed bool
 	var verifiedKeyID string
+	keyAlg := "unsigned"
 	if !opts.AllowUnsignedDev || len(trustedKeys) > 0 {
 		stmt, verifiedKeyID, err = intoto.VerifyDSSEWithOptions(data, intoto.VerifyDSSEOptions{
 			TrustedKeys: trustedKeys,
@@ -110,6 +129,12 @@ func Verify(opts Options) (*Result, error) {
 			}, fmt.Errorf("attestation signature verification failed: %w", err)
 		}
 		signed = true
+		for _, tk := range trustedKeys {
+			if intoto.KeyIDForPublicKey(tk) == verifiedKeyID {
+				keyAlg = tk.Algorithm()
+				break
+			}
+		}
 	} else {
 		line, lineErr := intoto.SingleNonEmptyLine(data)
 		if lineErr != nil {
@@ -224,6 +249,7 @@ func Verify(opts Options) (*Result, error) {
 	return &Result{
 		Passed:              true,
 		Signed:              signed,
+		KeyAlgorithm:        keyAlg,
 		VerifiedKeyID:       verifiedKeyID,
 		BinaryPath:          absBinary,
 		SubjectName:         matchedSubject.Name,
@@ -327,23 +353,6 @@ func verifyWorkspaceSources(absWorkDir, absBinary, absAttestation string, source
 		}
 	}
 	return nil
-}
-
-func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum allowed size (%d bytes)", path, maxBytes)
-	}
-	return data, nil
 }
 
 func hashFileDual(path string) (pqc.DualDigests, error) {

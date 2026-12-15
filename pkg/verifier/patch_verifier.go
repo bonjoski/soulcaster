@@ -63,7 +63,7 @@ func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error
 		if !filepath.IsAbs(absPatch) {
 			absPatch = filepath.Join(workDir, opts.PatchPath)
 		}
-		data, errRead := readBoundedFile(absPatch, maxAttestationBytes)
+		data, errRead := pqc.ReadRegularNoFollow(absPatch, maxAttestationBytes)
 		if errRead != nil {
 			return nil, fmt.Errorf("failed to read patch file %s: %w", absPatch, errRead)
 		}
@@ -80,7 +80,7 @@ func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error
 	} else if opts.BaseFile != "" || opts.HeadFile != "" {
 		analysis, err = analyzer.AnalyzeFilePair(opts.BaseFile, opts.HeadFile)
 		subjectName = filepath.Base(opts.HeadFile)
-		if data, errRead := readBoundedFile(opts.HeadFile, maxAttestationBytes); errRead == nil {
+		if data, errRead := pqc.ReadRegularNoFollow(opts.HeadFile, maxAttestationBytes); errRead == nil {
 			subjectBytes = data
 		} else {
 			subjectBytes = []byte(opts.HeadFile)
@@ -189,7 +189,7 @@ func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error
 
 // VerifySecondaryGateAttestation reads and verifies an in-toto secondary gate statement.
 func VerifySecondaryGateAttestation(attestationPath string) (*intoto.SecondaryGateStatement, error) {
-	data, err := readBoundedFile(attestationPath, maxAttestationBytes)
+	data, err := pqc.ReadRegularNoFollow(attestationPath, maxAttestationBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read gate attestation %s: %w", attestationPath, err)
 	}

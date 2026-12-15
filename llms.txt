@@ -1,19 +1,31 @@
 # Soulcaster
 
-> Runtime hermetic compiler attestation interceptor generating in-toto v1.0 and SLSA v1.0 provenance with TOCTOU source defense.
+> Runtime hermetic compiler attestation interceptor generating CNSA 2.0 (ML-DSA-87 DSSE + dual SHA-512/SHA-256) in-toto v1.0 and SLSA v1.0 provenance with TOCTOU source defense.
 
 ## Core Capabilities
-- Compiler Interception: Transparently wraps `go build`, `cargo`, `clang`, and `make`.
-- TOCTOU Defense: Hashes input source trees immediately before and after compilation to detect mid-build tampering.
-- Hermetic Network Isolation: Disables remote network access during compilation (`GOPROXY=off`, `GOSUMDB=off`).
-- Standardized Provenance: Emits in-toto v1.0 Statements with SLSA v1.0 Provenance predicates (`<binary>.intoto.jsonl`).
-- Fail-Closed Protection: Automatically deletes unattested or tampered binaries.
+- **Compiler Interception (`wrap` / `run` — DESTRUCTIVE on TOCTOU violation):** Wraps `go build`, `cargo`, `clang`, and `make` inside an immutable read-only source snapshot; deletes/shreds compromised output binaries if source files mutate mid-build (`exit 1`). Records explicit `hermeticity_tier` (`netns_isolated`, `go_env_only`, `unisolated`).
+- **Hermetic Environment Isolation:** Strips `GOFLAGS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `RUSTC_WRAPPER`, `CC`, `CXX` and sets `GOPROXY=off`, `GOSUMDB=off`.
+- **Fail-Closed Verification (`verify` — Read-Only):** Re-hashes binaries and verifies paired `SHA-512` + `SHA-256` digests plus `ML-DSA-87` DSSE envelopes (exits `10` on tamper, signature, or `SOULCASTER_CNSA2_STRICT=1` denial; supports `--allow-unsigned-dev` only for unsigned local dev builds and `--attestation -` for bounded 32 MiB stdin).
+- **Offline Inspection & Preflight (`inspect`, `doctor` — Read-Only):** Inspects `.intoto.jsonl` envelopes without touching a live binary and audits local compilers, key env readiness, CNSA 2.0 posture, and OS isolation tier.
 
-## CLI Usage
-- `soulcaster wrap -o <out> -- <cmd>`: Wraps compiler and emits attestation file.
-- `soulcaster verify --binary <path> --attestation <jsonl>`: Cryptographically validates provenance.
-- `soulcaster inspect --attestation <jsonl>`: Inspects provenance materials and builder environment.
+## Live CLI Subcommands
+- **Mutating / Build:**
+  - `soulcaster wrap [--sign] [--dry-run] [--json] -o <bin> -- <cmd>`: Wraps compiler, enforces TOCTOU snapshot, writes atomic `<bin>.intoto.jsonl` (alias: `run`).
+  - `soulcaster receipt --artifact <path> [--out <jsonl>] [--json] [--why]`: Generates a 100% local in-toto v1.0 / SLSA v1.0 provenance receipt.
+- **Read-Only Verification & Gates:**
+  - `soulcaster verify [--public-key <pub> | --allow-unsigned-dev] [--cnsa2-strict] [--verify-sources] [--attestation <jsonl|->] [--json] <binary>`
+  - `soulcaster inspect [--attestation <jsonl|->] [--json] [<jsonl>]`
+  - `soulcaster verify-patch [--base <ref|path> --head <ref|path> | --patch <diff>] [--strict] [--json]`
+  - `soulcaster verify-variant [--file <path> | --base <ref> --head <ref>] [--attestation <jsonl>] [--json]`
+  - `soulcaster policy <manifest|validate --stdin>`
+- **Diagnostics & Help (Read-Only):**
+  - `soulcaster doctor [--json] [-q]`
+  - `soulcaster explain [receipt|slsa|toctou|verify-patch|wrap|verify|cnsa2] [--why] [--json]`
+  - `soulcaster completion <bash|zsh|fish>` & `soulcaster version [--json] [-q]`
+
+## Exit Codes
+- `0`: ok | `1`: build/runtime error | `2`: usage/flag error | `10`: signature, tamper, or CNSA 2.0 policy denial.
 
 ## Key Files & Paths
-- Attestation Output: `<binary>.intoto.jsonl`
+- Attestation Output: `<binary>.intoto.jsonl` (written atomically via `os.OpenRoot`)
 - Documentation: README.md & AGENTS.md

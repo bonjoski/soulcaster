@@ -71,8 +71,8 @@ Compiling the same source tree on any identical architecture produces the exact 
 
 ## 8. Troubleshooting & Common Pitfalls
 
-- **Issue:** Compiler fails looking for custom library path.  
-  **Remediation:** Whitelist specific build environment variables with `--allow-env`:
+- **Issue:** Compiler fails looking for custom vendored modules or local CGO paths in strict hermetic mode (`GOPROXY=off`).  
+  **Remediation:** Vendor dependencies into the workspace (`go mod vendor`) before wrapping, or inspect planned build isolation with `--dry-run` (use `--hermetic=false` only when temporarily debugging non-hermetic toolchain paths):
   ```bash
-  soulcaster wrap --allow-env CGO_CFLAGS -- go build ...
+  soulcaster wrap --dry-run -o bin/myapp -- go build -mod=vendor -o bin/myapp ./cmd/myapp
   ```

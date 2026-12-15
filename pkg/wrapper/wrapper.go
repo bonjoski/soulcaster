@@ -506,6 +506,11 @@ func writeFileAtomic(destPath string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// ValidateCompilerArgs rejects dangerous compiler wrapper/plugin injection flags.
+func ValidateCompilerArgs(cmd []string) error {
+	return validateCompilerArgs(cmd)
+}
+
 func validateCompilerArgs(cmd []string) error {
 	for i := 1; i < len(cmd); i++ {
 		arg := strings.TrimSpace(cmd[i])
@@ -629,6 +634,11 @@ func prepareExecCommand(cmd []string, absWorkDir, absOutput string) []string {
 		}
 	}
 	return out
+}
+
+// DetectOutputBinary infers the compiled target binary path from -o/--output compiler flags.
+func DetectOutputBinary(cmd []string) string {
+	return detectOutputBinary(cmd)
 }
 
 func detectOutputBinary(cmd []string) string {

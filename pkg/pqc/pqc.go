@@ -839,3 +839,66 @@ func DecodeBase64Flexible(s string) ([]byte, error) {
 	}
 	return base64.RawURLEncoding.Strict().DecodeString(s)
 }
+
+// ReadRegularNoFollow reads a regular non-symlink file bounded to maxBytes using
+// os.OpenRoot + O_NOFOLLOW (on Unix) + os.SameFile inode verification.
+func ReadRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("file path cannot be empty")
+	}
+	absPath, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return nil, err
+	}
+	linfo, err := os.Lstat(absPath)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkViolation, filepath.Base(absPath))
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", filepath.Base(absPath))
+	}
+	if linfo.Size() > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum allowed size (%d bytes)", filepath.Base(absPath), maxBytes)
+	}
+
+	root, err := os.OpenRoot(filepath.Dir(absPath))
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	base := filepath.Base(absPath)
+	rootLinfo, err := root.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if rootLinfo.Mode()&os.ModeSymlink != 0 || !rootLinfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrSymlinkViolation, base)
+	}
+
+	f, err := openRegularNoFollow(root, base)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(rootLinfo, finfo) {
+		return nil, fmt.Errorf("%w: %q changed during open", ErrSymlinkViolation, base)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum allowed size (%d bytes)", base, maxBytes)
+	}
+	return data, nil
+}

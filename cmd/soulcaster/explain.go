@@ -24,13 +24,13 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 		case a == "--why":
 			showWhy = true
 		case isHelpArg(a):
-			_, _ = fmt.Fprintln(stdout, "Usage: soulcaster explain [receipt|slsa|toctou|verify-patch] [--why] [--json]")
+			_, _ = fmt.Fprintln(stdout, "Usage: soulcaster explain [receipt|slsa|toctou|verify-patch|wrap|verify|cnsa2] [--why] [--json]")
 			return ux.ExitOK
 		case strings.HasPrefix(a, "-"):
 			return renderUsageErr(stderr, "SOULCASTER_EXPLAIN_FLAGS", fmt.Sprintf("unknown flag %q", a), "soulcaster explain --help", resolveJSONFlag(args, defaultJSONOutput()), showWhy)
 		default:
 			if topicSet {
-				return renderUsageErr(stderr, "SOULCASTER_EXPLAIN_ARGS", fmt.Sprintf("unexpected extra argument %q", a), "soulcaster explain [receipt|slsa|toctou|verify-patch]", asJSON, showWhy)
+				return renderUsageErr(stderr, "SOULCASTER_EXPLAIN_ARGS", fmt.Sprintf("unexpected extra argument %q", a), "soulcaster explain [receipt|slsa|toctou|verify-patch|wrap|verify|cnsa2]", asJSON, showWhy)
 			}
 			topic = strings.ToLower(strings.TrimSpace(a))
 			topicSet = true
@@ -44,6 +44,8 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 		topic = "slsa"
 	case "patch", "ast":
 		topic = "verify-patch"
+	case "cnsa", "ml-dsa-87", "mldsa87":
+		topic = "cnsa2"
 	}
 
 	explanations := map[string]*ux.FixForwardError{
@@ -87,6 +89,36 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			References:     []string{"OWASP-LLM02", "CWE-78"},
 			ExitCode:       0,
 		},
+		"wrap": {
+			Tool:           "soulcaster",
+			Code:           "SOULCASTER_EXPLAIN_WRAP",
+			Summary:        "Hermetic compiler wrapping with read-only staging and TOCTOU shred protection",
+			RemediationCmd: "soulcaster wrap -o bin/app -- go build -o bin/app .",
+			WhyOneLiner:    "Snapshots sources into an immutable staging dir, blocks network env leaks, and shreds output if inputs change mid-build.",
+			DeepWhy:        "`soulcaster wrap` strips dangerous compiler/linker variables (`GOFLAGS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`), records `hermeticity_tier` (`netns_isolated`, `go_env_only`, or `unisolated`), and atomically writes `<binary>.intoto.jsonl` (supporting `--dry-run` for previewing paths cleanly).",
+			References:     []string{"https://slsa.dev/spec/v1.0/provenance", "CWE-367"},
+			ExitCode:       0,
+		},
+		"verify": {
+			Tool:           "soulcaster",
+			Code:           "SOULCASTER_EXPLAIN_VERIFY",
+			Summary:        "Offline binary and source verification against in-toto DSSE attestations",
+			RemediationCmd: "soulcaster verify --public-key release.pub bin/app",
+			WhyOneLiner:    "Enforces multi-digest AND verification (SHA-512 + SHA-256), DSSE signatures, and exit 10 on tampering.",
+			DeepWhy:        "`soulcaster verify` auto-discovers `<binary>.intoto.jsonl` (or reads stdin via `--attestation -`), displays explicit trust posture (`ML-DSA-87 DSSE`, `WARN: legacy-ed25519`, or `UNSIGNED-DEV`), and optionally re-hashes every workspace source with `--verify-sources`.",
+			References:     []string{"CWE-345", "CWE-494"},
+			ExitCode:       0,
+		},
+		"cnsa2": {
+			Tool:           "soulcaster",
+			Code:           "SOULCASTER_EXPLAIN_CNSA2",
+			Summary:        "CNSA 2.0 ML-DSA-87 signatures paired with dual SHA-512 + SHA-256 artifact digests",
+			RemediationCmd: "SOULCASTER_CNSA2_STRICT=1 soulcaster verify --public-key release.pub bin/app",
+			WhyOneLiner:    "Signs attestations with FIPS 204 ML-DSA-87 DSSE and requires valid SHA-512 digests under strict mode.",
+			DeepWhy:        "Soulcaster signs with NIST FIPS 204 ML-DSA-87 and hashes subjects/sources with both SHA-512 and SHA-256. Pass `--cnsa2-strict` (or set `SOULCASTER_CNSA2_STRICT=1`) to fail closed on legacy Ed25519 signatures or SHA-256-only subjects.",
+			References:     []string{"FIPS-204", "CNSA-2.0"},
+			ExitCode:       0,
+		},
 	}
 
 	entry, ok := explanations[topic]
@@ -96,8 +128,8 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 			Code:           "SOULCASTER_EXPLAIN_UNKNOWN_TOPIC",
 			Summary:        fmt.Sprintf("Unknown explain topic %q", topic),
 			RemediationCmd: "soulcaster explain receipt --why",
-			WhyOneLiner:    "Available topics: receipt, slsa, toctou, verify-patch.",
-			DeepWhy:        "Run `soulcaster explain <topic> --why` with one of: receipt, slsa, toctou, verify-patch.",
+			WhyOneLiner:    "Available topics: receipt, slsa, toctou, verify-patch, wrap, verify, cnsa2.",
+			DeepWhy:        "Run `soulcaster explain <topic> --why` with one of: receipt, slsa, toctou, verify-patch, wrap, verify, cnsa2.",
 			ExitCode:       1,
 		}
 		_ = ffe.Render(stderr, asJSON, showWhy)

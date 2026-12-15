@@ -38,12 +38,18 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runWrap(rest, stdout, stderr)
 	case "receipt":
 		return runReceipt(rest, stdout, stderr)
+	case "inspect":
+		return runInspect(rest, stdin, stdout, stderr)
+	case "doctor":
+		return runDoctor(rest, stdout, stderr)
+	case "completion":
+		return runCompletion(rest, stdout, stderr)
 	case "explain":
 		return runExplain(rest, stdout, stderr)
 	case "policy":
 		return runPolicyIO(rest, stdin, stdout, stderr)
 	case "verify":
-		return runVerify(rest, stdout, stderr)
+		return runVerify(rest, stdin, stdout, stderr)
 	case "verify-patch":
 		return runVerifyPatch(rest, stdout, stderr)
 	case "verify-variant":
@@ -73,7 +79,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Code:           "SOULCASTER_UNKNOWN_COMMAND",
 			Summary:        fmt.Sprintf("Unknown command %q", command),
 			RemediationCmd: "soulcaster --help",
-			WhyOneLiner:    "Supported commands: wrap, run, receipt, verify, verify-patch, verify-variant, policy, explain, version.",
+			WhyOneLiner:    "Supported commands: wrap, run, receipt, inspect, verify, verify-patch, verify-variant, doctor, policy, explain, completion, version.",
 			ExitCode:       ux.ExitUsageErr,
 		}
 		_ = ffe.Render(stderr, asJSON, showWhy)
@@ -87,20 +93,28 @@ func printUsage(w io.Writer) {
 Usage:
   soulcaster <command> [flags]
 
-Build & Attest:
-  wrap            Wrap a compiler/build command, capture provenance, and emit in-toto SLSA attestation
+Build & Attest (Mutating — wrap shreds tampered binaries on TOCTOU violation):
+  wrap            Wrap a compiler/build command, capture provenance, and emit in-toto SLSA attestation [--dry-run]
   run             Alias for wrap (universal ecosystem runner verb)
   receipt         Generate a portable 100% local in-toto v1.0 / SLSA v1.0 provenance receipt JSONL
 
-Verify & Security Gates:
-  verify          Verify binary integrity and hermeticity against an in-toto attestation
+Verify & Security Gates (Read-Only):
+  verify          Verify binary integrity and hermeticity against an in-toto attestation [--attestation <jsonl|->]
+  inspect         Inspect an attestation JSONL offline without verifying against a live binary
   verify-patch    Run differential AST security analysis on a patch/diff and emit SLSA gate attestation
   verify-variant  Run anti-patchslop variant mutation analysis and compiler hardening verification
   policy          Inspect or validate PPMS/EPVP policy manifests (manifest, validate)
 
-Diagnostics & Help:
-  explain         Explain receipt, slsa, toctou, or verify-patch with progressive disclosure (--why)
+Diagnose & Help (Read-Only):
+  doctor          Check compiler toolchains, key env readiness, CNSA 2.0 posture, and OS isolation [--json]
+  explain         Explain receipt, slsa, toctou, verify-patch, wrap, verify, or cnsa2 (--why)
+  completion      Generate shell completion scripts (bash, zsh, fish)
   version         Display Soulcaster version and build provenance [--json]
+
+Start Here:
+  1. soulcaster doctor
+  2. soulcaster wrap -o bin/app -- go build -o bin/app .
+  3. soulcaster verify --allow-unsigned-dev bin/app
 
 Exit Codes:
   0  ok | 1  build/runtime error | 2  usage/flag error | 10  signature/tamper/policy denial
@@ -167,6 +181,7 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 	hermetic := fs.Bool("hermetic", true, "Enforce hermetic environment constraints (e.g. GOPROXY=off)")
 	sign := fs.Bool("sign", false, "Cryptographically sign attestation as an ML-DSA-87 DSSE envelope (CNSA 2.0)")
 	signingKey := fs.String("signing-key", "", "Path or encoded ML-DSA-87 private key (or SOULCASTER_SIGNING_KEY)")
+	dryRun := fs.Bool("dry-run", false, "Preview planned hermeticity tier and output paths without executing compiler")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "Emit structured JSON provenance summary to stdout")
 	quiet := fs.Bool("quiet", false, "Suppress non-error summary output")
 	fs.BoolVar(quiet, "q", false, "Alias for --quiet")
@@ -195,6 +210,60 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 		}
 		_ = ffe.Render(stderr, *asJSON, *showWhy)
 		return ux.ExitUsageErr
+	}
+
+	if *dryRun {
+		if err := wrapper.ValidateCompilerArgs(buildCmd); err != nil {
+			ffe := &ux.FixForwardError{
+				Tool:           "soulcaster",
+				Code:           "SOULCASTER_WRAP_BLOCKED_ARGS",
+				Summary:        fmt.Sprintf("Blocked compiler argument in --dry-run: %v", err),
+				RemediationCmd: "soulcaster explain wrap --why",
+				WhyOneLiner:    "Soulcaster blocks compiler plugin/overlay injection flags (-toolexec, -overlay, -fplugin).",
+				ExitCode:       ux.ExitGeneralErr,
+				ExplainTopic:   "wrap",
+			}
+			_ = ffe.Render(stderr, *asJSON, *showWhy)
+			return ux.ExitGeneralErr
+		}
+		plannedOut := *outputBinary
+		if plannedOut == "" {
+			plannedOut = wrapper.DetectOutputBinary(buildCmd)
+		}
+		plannedAttest := *attestationPath
+		if plannedAttest == "" && plannedOut != "" {
+			plannedAttest = plannedOut + ".intoto.jsonl"
+		}
+		tier := intoto.HermeticityTierUnisolated
+		if *hermetic {
+			tier = intoto.HermeticityTierGoEnvOnly
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(map[string]any{
+				"status":           "dry_run",
+				"dry_run":          true,
+				"command":          buildCmd,
+				"output_binary":    plannedOut,
+				"attestation_path": plannedAttest,
+				"signed":           *sign,
+				"hermetic_mode":    *hermetic,
+				"hermeticity_tier": tier,
+			})
+			return ux.ExitOK
+		}
+		if !*quiet {
+			_, _ = fmt.Fprintf(stdout, "[DRY-RUN] Soulcaster wrap plan (tier=%s, hermetic=%t, sign=%t)\n", tier, *hermetic, *sign)
+			_, _ = fmt.Fprintf(stdout, "  Command:          %s\n", strings.Join(buildCmd, " "))
+			if plannedOut != "" {
+				_, _ = fmt.Fprintf(stdout, "  Output Binary:    %s\n", plannedOut)
+			}
+			if plannedAttest != "" {
+				_, _ = fmt.Fprintf(stdout, "  Attestation File: %s\n", plannedAttest)
+			}
+		}
+		return ux.ExitOK
 	}
 
 	childStdout := stdout
@@ -266,9 +335,9 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func runVerify(args []string, stdout, stderr io.Writer) int {
+func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	attestationPath := fs.String("attestation", "", "Path to in-toto SLSA attestation file")
+	attestationPath := fs.String("attestation", "", "Path to in-toto SLSA attestation file (or '-' for stdin)")
 	verifySources := fs.Bool("verify-sources", false, "Also verify local source file hashes match attestation")
 	publicKey := fs.String("public-key", "", "Path or encoded trusted ML-DSA-87 (or legacy Ed25519) public key (or SOULCASTER_PUBLIC_KEY)")
 	allowUnsignedDev := fs.Bool("allow-unsigned-dev", false, "Accept unsigned raw in-toto statements (local development only)")
@@ -321,9 +390,40 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		attest = binaryPath + ".intoto.jsonl"
 	}
 
+	var attestData []byte
+	fromStdin := attest == "-"
+	if fromStdin {
+		var rerr error
+		attestData, rerr = readAttestationBounded("-", stdin)
+		if rerr != nil {
+			ffe := &ux.FixForwardError{
+				Tool:           "soulcaster",
+				Code:           "SOULCASTER_VERIFY_READ_ERROR",
+				Summary:        fmt.Sprintf("Failed reading attestation from stdin: %v", rerr),
+				RemediationCmd: "soulcaster verify --attestation bin/app.intoto.jsonl bin/app",
+				ExitCode:       ux.ExitGeneralErr,
+			}
+			_ = ffe.Render(stderr, *asJSON, *showWhy)
+			return ux.ExitGeneralErr
+		}
+		if len(attestData) == 0 {
+			ffe := &ux.FixForwardError{
+				Tool:           "soulcaster",
+				Code:           "SOULCASTER_VERIFY_EMPTY_STDIN",
+				Summary:        "Empty attestation received on stdin ('-')",
+				RemediationCmd: "cat bin/app.intoto.jsonl | soulcaster verify --attestation - bin/app",
+				ExitCode:       ux.ExitUsageErr,
+			}
+			_ = ffe.Render(stderr, *asJSON, *showWhy)
+			return ux.ExitUsageErr
+		}
+	}
+
 	opts := verifier.Options{
-		AttestationPath:  attest,
-		BinaryPath:       binaryPath,
+		AttestationPath:      attest,
+		AttestationFromStdin: fromStdin,
+		AttestationData:      attestData,
+		BinaryPath:           binaryPath,
 		VerifySources:    *verifySources,
 		PublicKey:        *publicKey,
 		AllowUnsignedDev: *allowUnsignedDev,
@@ -349,17 +449,32 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		return ux.ExitPolicyDeny
 	}
 
+	cryptoBanner := "UNSIGNED-DEV"
+	if res.Signed {
+		switch res.KeyAlgorithm {
+		case "Ed25519":
+			cryptoBanner = "WARN: legacy-ed25519"
+		case "ML-DSA-87", "":
+			cryptoBanner = "ML-DSA-87 DSSE"
+		default:
+			cryptoBanner = res.KeyAlgorithm
+		}
+	}
+
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(map[string]any{
 			"passed":                res.Passed,
 			"signed":                res.Signed,
+			"crypto_banner":         cryptoBanner,
+			"key_algorithm":         res.KeyAlgorithm,
 			"verified_key_id":       res.VerifiedKeyID,
 			"binary_path":           res.BinaryPath,
 			"attestation_path":      attest,
 			"sha512":                res.ActualDigest,
 			"sha256":                res.ActualSHA256,
+			"sources_verified":      *verifySources,
 			"source_files_verified": res.SourceFilesVerified,
 			"hermetic_mode":         res.HermeticMode,
 			"hermeticity_tier":      res.HermeticityTier,
@@ -373,12 +488,13 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	}
 
 	_, _ = fmt.Fprintf(stdout, "%s\n", res.Message)
+	_, _ = fmt.Fprintf(stdout, "  Trust Posture:    %s\n", cryptoBanner)
 	_, _ = fmt.Fprintf(stdout, "  Binary:           %s\n", res.BinaryPath)
 	_, _ = fmt.Fprintf(stdout, "  SHA-512 Digest:   %s\n", res.ActualDigest)
 	_, _ = fmt.Fprintf(stdout, "  SHA-256 Digest:   %s\n", res.ActualSHA256)
 	_, _ = fmt.Fprintf(stdout, "  Attestation:      %s\n", attest)
 	_, _ = fmt.Fprintf(stdout, "  DSSE Signed:      %t\n", res.Signed)
-	_, _ = fmt.Fprintf(stdout, "  Source Files:     %d checked\n", res.SourceFilesVerified)
+	_, _ = fmt.Fprintf(stdout, "  Source Files:     %d checked (sources_verified=%t)\n", res.SourceFilesVerified, *verifySources)
 	_, _ = fmt.Fprintf(stdout, "  Hermetic Mode:    %t\n", res.HermeticMode)
 	_, _ = fmt.Fprintf(stdout, "  Hermeticity Tier: %s\n", res.HermeticityTier)
 	return ux.ExitOK

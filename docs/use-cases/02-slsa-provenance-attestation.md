@@ -22,29 +22,33 @@ Use **Soulcaster Provenance Generation** during release builds. Soulcaster gener
 
 ```mermaid
 flowchart TD
-    Build["Release Build Execution"] --> Wrap["soulcaster wrap --attest -o bin/app"]
+    Build["Release Build Execution"] --> Wrap["soulcaster wrap --sign -o bin/app"]
     
     Wrap --> Binary["Compiled Binary (bin/app)"]
-    Wrap --> Attestation["Signed SLSA Provenance (bin/app.intoto.jsonl)<br/>• Git Commit Hash<br/>• Source Tree Merkle Digest<br/>• Build Toolchain Hashes"]
+    Wrap --> Attestation["ML-DSA-87 Signed SLSA Provenance (bin/app.intoto.jsonl)<br/>• Git Commit Hash<br/>• Source Tree SHA-512 Digest<br/>• Build Toolchain Hashes"]
 ```
 
 ---
 
 ## 4. Prerequisites
 
-1. **Soulcaster CLI:** Version 1.0+ on `$PATH`.
+1. **Soulcaster CLI:** Version `v0.5.2+` on `$PATH` (via `brew install bonjoski/tap/soulcaster`).
 2. **Git Repository:** Clean working tree recommended for release builds.
 
 ---
 
 ## 5. Step-by-Step Recipe
 
-### Step 1: Compile Binary with Attestation
+### Step 1: Preview and Compile Binary with ML-DSA-87 Signed Attestation
 ```bash
+# Preview output paths and hermeticity tier first
+soulcaster wrap --dry-run --sign -o bin/myapp -- go build -o bin/myapp ./cmd/myapp
+
+# Build and emit signed DSSE in-toto provenance (writes bin/myapp.intoto.jsonl by default)
 soulcaster wrap \
-  --attest \
-  --out bin/myapp \
-  --predicate-out bin/myapp.intoto.jsonl \
+  --sign \
+  -o bin/myapp \
+  --attestation bin/myapp.intoto.jsonl \
   -- go build -o bin/myapp ./cmd/myapp
 ```
 
@@ -52,11 +56,11 @@ soulcaster wrap \
 
 ## 6. Verification & Expected Output
 
-Inspect the generated provenance predicate:
+Inspect the generated provenance metadata without trusting remote network endpoints:
 ```bash
-cat bin/myapp.intoto.jsonl | jq .
+soulcaster inspect --attestation bin/myapp.intoto.jsonl --json | jq .
 ```
-Expected output:
+Expected payload inside the signed DSSE envelope:
 ```json
 {
   "_type": "https://in-toto.io/Statement/v1",
@@ -64,6 +68,7 @@ Expected output:
     {
       "name": "bin/myapp",
       "digest": {
+        "sha512": "c4f19a...",
         "sha256": "8f3e2a1b9c..."
       }
     }
@@ -73,7 +78,7 @@ Expected output:
     "buildDefinition": {
       "buildType": "https://github.com/bonjoski/soulcaster/build/v1",
       "externalParameters": {
-        "command": "go build -o bin/myapp ./cmd/myapp"
+        "command": ["go", "build", "-o", "bin/myapp", "./cmd/myapp"]
       }
     }
   }
@@ -84,11 +89,11 @@ Expected output:
 
 ## 7. Security Invariants & Blast Radius
 
-- **Tamper Evidence:** If the binary is modified by even a single byte after compilation, the cryptographic subject digest mismatch causes verification to fail.
+- **Tamper Evidence:** If the binary is modified by even a single byte after compilation, the cryptographic SHA-512 + SHA-256 subject digest mismatch causes verification to fail.
 
 ---
 
 ## 8. Troubleshooting & Common Pitfalls
 
-- **Issue:** Dirty working tree warning.  
-  **Remediation:** Commit all staged changes before running release attestation, or pass `--allow-dirty` for local development.
+- **Issue:** Signed build has untracked or uncommitted workspace changes.  
+  **Remediation:** Commit staged changes before release signing, or inspect the captured source manifest and `hermeticity_tier` with `soulcaster inspect bin/myapp.intoto.jsonl` and `soulcaster explain wrap`.

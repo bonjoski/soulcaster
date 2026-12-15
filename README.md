@@ -29,35 +29,46 @@ Existing supply-chain security tools (like SBOM generators or static binary scan
 
 ## Quickstart
 
-### 1. Build a Binary with Soulcaster Wrap
-
+### 0. Pre-Flight Readiness Check
+Verify compiler toolchains, key env readiness, CNSA 2.0 posture, and truthful OS isolation tier (`netns_isolated` on Linux with `unshare`, `go_env_only` on macOS):
 ```bash
-soulcaster wrap -o bin/myapp -- go build -o bin/myapp ./cmd/myapp
+soulcaster doctor --json
 ```
 
-This compiles your application and produces:
-1. `bin/myapp` (compiled executable)
-2. `bin/myapp.intoto.jsonl` (in-toto SLSA provenance attestation)
+### Track A: 30-Second Unsigned Local Dev
+Wrap your compiler locally, inspect the generated receipt, and verify with explicit `--allow-unsigned-dev` (never use `--allow-unsigned-dev` for release binaries):
+```bash
+soulcaster wrap -o bin/myapp -- go build -o bin/myapp ./cmd/myapp
+soulcaster inspect --attestation bin/myapp.intoto.jsonl
+soulcaster verify --allow-unsigned-dev bin/myapp
+```
 
-### 2. Verify Binary Integrity
-
+### Track B: Signed CNSA 2.0 Release (`ML-DSA-87` DSSE + Dual `SHA-512`/`SHA-256`)
+1. Generate an ML-DSA-87 seed (`SOULCASTER_SIGNING_KEY` = base64 32-byte seed) and wrap-sign your release build:
+```bash
+SOULCASTER_SIGNING_KEY="$(openssl rand -base64 32)" \
+  soulcaster wrap --sign -o bin/myapp -- go build -o bin/myapp ./cmd/myapp
+```
+2. Verify fail-closed in strict CNSA 2.0 mode (`SOULCASTER_CNSA2_STRICT=1` or `--cnsa2-strict`) with a trusted ML-DSA-87 public key (`--public-key`):
 ```bash
 soulcaster verify --cnsa2-strict --public-key release.pub --attestation bin/myapp.intoto.jsonl bin/myapp
 ```
 
-Output:
+Example output:
 ```text
-[PASS] Signed Attestation & Integrity Verified (key=a1b2c3d4...): 12 source files, hermetic=true.
+[PASS] Signed Attestation & Integrity Verified (key=a1b2c3d4...): 12 source files, hermetic=true, hermeticity_tier=go_env_only.
+  Trust Posture:    ML-DSA-87 DSSE
   Binary:           /path/to/bin/myapp
   SHA-512 Digest:   cf83e1357eefb8bd...
   SHA-256 Digest:   821bc211ef5414a5...
   Attestation:      bin/myapp.intoto.jsonl
   DSSE Signed:      true
-  Source Files:     12 checked
+  Source Files:     12 checked (sources_verified=false)
   Hermetic Mode:    true
+  Hermeticity Tier: go_env_only
 ```
 
-If the binary or any tracked source file was tampered with, verification immediately halts with non-zero exit status:
+If the binary or any tracked source file was tampered with, verification immediately halts with exit status `10`:
 ```text
 [FAIL] verification failure: binary "myapp" has been tampered with or modified post-attestation: pqc: cryptographic digest mismatch: sha512 digest ...
   TAMPERED BINARY DETECTED! Multi-digest verification failed (pqc: cryptographic digest mismatch: ...)
@@ -71,10 +82,12 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 
 | Use Case | Scenario & Quick Recipe | Full Guide |
 | :--- | :--- | :--- |
-| **Hermetic Compiler Wrapping** | Enforce bit-for-bit reproducible builds with zero ambient environment leakage:<br/>`soulcaster wrap -o bin/myapp -- go build ...` | [Guide](docs/use-cases/01-hermetic-compiler-wrapping.md) |
-| **SLSA Level 3 Provenance Generation** | Output signed in-toto SLSA v1.0 provenance during release builds:<br/>`soulcaster wrap --attest -o bin/myapp -- <cmd>` | [Guide](docs/use-cases/02-slsa-provenance-attestation.md) |
-| **Offline Provenance Verification** | Validate downloaded binary against signed provenance offline:<br/>`soulcaster verify bin/myapp bin/myapp.intoto.jsonl` | [Guide](docs/use-cases/03-offline-provenance-verification.md) |
+| **Hermetic Compiler Wrapping** | Enforce reproducible builds with `--dry-run` preview or full snapshot wrap:<br/>`soulcaster wrap --dry-run -o bin/myapp -- go build -o bin/myapp .` | [Guide](docs/use-cases/01-hermetic-compiler-wrapping.md) |
+| **SLSA Level 3 Provenance Generation** | Output ML-DSA-87 DSSE signed in-toto SLSA v1.0 provenance during release builds:<br/>`soulcaster wrap --sign -o bin/myapp -- go build -o bin/myapp .` | [Guide](docs/use-cases/02-slsa-provenance-attestation.md) |
+| **Offline Provenance Verification** | Validate downloaded binary (with auto-discovered `.intoto.jsonl` or `--attestation -` stdin pipe):<br/>`soulcaster verify --cnsa2-strict --public-key release.pub bin/myapp` | [Guide](docs/use-cases/03-offline-provenance-verification.md) |
 | **Portable Local Provenance Receipts (`--why`)** | Emit a 100% local in-toto v1.0 / SLSA v1.0 JSONL receipt with symlink defense and progressive disclosure:<br/>`soulcaster receipt --artifact dist/app --out receipts/provenance.intoto.jsonl --why` | [Recipe](#portable-local-receipts--progressive-disclosure---why) |
+| **Offline Inspection & Preflight** | Inspect any attestation offline (file or stdin) or check local toolchain readiness:<br/>`soulcaster inspect bin/myapp.intoto.jsonl --json && soulcaster doctor --json` | [CLI Help](#portable-local-receipts--progressive-disclosure---why) |
+| **Differential & Variant Security Gates** | Analyze patches for secondary vulnerabilities or anti-patchslop regressions:<br/>`soulcaster verify-patch --base main --head HEAD --json && soulcaster verify-variant --help` | [CLI Help](#portable-local-receipts--progressive-disclosure---why) |
 
 ### Portable Local Receipts & Progressive Disclosure (`--why`)
 
@@ -88,9 +101,12 @@ soulcaster receipt --artifact dist/app --out receipts/provenance.intoto.jsonl
 soulcaster receipt --artifact dist/app --out receipts/provenance.intoto.jsonl --why
 soulcaster receipt --artifact dist/app --json
 
-# Progressive disclosure topics: receipt, slsa, toctou, verify-patch
+# Progressive disclosure topics: receipt, slsa, toctou, verify-patch, wrap, verify, cnsa2
 soulcaster explain receipt --why
-soulcaster explain toctou --json
+soulcaster explain cnsa2 --json
+
+# Shell completions (bash, zsh, fish)
+soulcaster completion zsh
 ```
 
 ---
