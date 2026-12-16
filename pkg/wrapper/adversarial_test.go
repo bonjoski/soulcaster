@@ -2,11 +2,14 @@ package wrapper
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
 	"github.com/bonjoski/soulcaster/pkg/pqc"
@@ -265,5 +268,76 @@ func TestAdversarialMidBuildABBASwapIsolatedBySnapshot(t *testing.T) {
 	}
 	if strings.Contains(string(compiled), "BACKDOOR") {
 		t.Fatalf("Mid-build AB-BA swap succeeded! Staged compiler read BACKDOOR instead of immutable snapshot")
+	}
+}
+
+func TestAdversarialWrapContext_BoundedTimeoutTerminatesHangingBuild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix shell sleep test")
+	}
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptPath := filepath.Join(t.TempDir(), "hang_compiler.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nsleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	outBin := filepath.Join(workDir, "out_bin")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := WrapContext(ctx, Config{
+		Command:      []string{scriptPath},
+		WorkDir:      workDir,
+		OutputBinary: outBin,
+		Hermetic:     true,
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected WrapContext to fail when build exceeds context deadline")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("WrapContext failed to terminate hanging compiler promptly: elapsed=%v", elapsed)
+	}
+
+	// Verify descendant background processes holding stdout pipe open are also killed via process group.
+	pgScript := filepath.Join(t.TempDir(), "hang_pg.sh")
+	if err := os.WriteFile(pgScript, []byte("#!/bin/sh\n(sleep 30) &\nwait\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var stdoutBuf bytes.Buffer
+	pgCtx, pgCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer pgCancel()
+	pgStart := time.Now()
+	_, pgErr := WrapContext(pgCtx, Config{
+		Command:      []string{pgScript},
+		WorkDir:      workDir,
+		OutputBinary: outBin,
+		Hermetic:     true,
+		Stdout:       &stdoutBuf,
+		Stderr:       &bytes.Buffer{},
+	})
+	pgElapsed := time.Since(pgStart)
+	if pgErr == nil {
+		t.Fatal("expected WrapContext to fail when descendant process exceeds deadline")
+	}
+	if pgElapsed > 3*time.Second {
+		t.Fatalf("WrapContext blocked on descendant holding stdout pipe: elapsed=%v", pgElapsed)
+	}
+
+	// Pre-canceled context must fail before spawning the compiler.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if _, err := WrapContext(preCtx, Config{
+		Command:      []string{scriptPath},
+		WorkDir:      workDir,
+		OutputBinary: outBin,
+	}); err == nil {
+		t.Fatal("expected WrapContext to fail immediately on pre-canceled context")
 	}
 }

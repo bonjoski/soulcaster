@@ -2,6 +2,7 @@ package astdiff
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,13 +10,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 )
 
 const (
-	maxAnalyzedFileBytes = 32 << 20 // 32 MiB max single source file
-	maxDiffBytes         = 64 << 20 // 64 MiB max git diff / patch stream
+	maxAnalyzedFileBytes   = 32 << 20 // 32 MiB max single source file
+	maxDiffBytes           = 64 << 20 // 64 MiB max git diff / patch stream
+	defaultGitCommandLimit = 30 * time.Second
 )
+
+var errCommandOutputExceeded = errors.New("command output exceeded byte limit")
 
 // LanguageAnalyzer is the interface implemented by language-specific AST engines.
 type LanguageAnalyzer interface {
@@ -184,6 +189,14 @@ func ValidateGitRef(ref string) error {
 
 // AnalyzeGitDiff extracts diff from git repository and evaluates using bounded git object contents.
 func (a *Analyzer) AnalyzeGitDiff(repoDir, baseRef, headRef string) (*AnalysisResult, error) {
+	return a.AnalyzeGitDiffContext(context.Background(), repoDir, baseRef, headRef)
+}
+
+// AnalyzeGitDiffContext extracts diff from git repository with bounded command execution context.
+func (a *Analyzer) AnalyzeGitDiffContext(ctx context.Context, repoDir, baseRef, headRef string) (*AnalysisResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if headRef == "" {
 		headRef = "HEAD"
 	}
@@ -200,7 +213,7 @@ func (a *Analyzer) AnalyzeGitDiff(repoDir, baseRef, headRef string) (*AnalysisRe
 	}
 
 	// 1. Get raw diff safely with --no-ext-diff and -- separator.
-	diffBytes, err := runBoundedCommand(absRepoDir, maxDiffBytes, "git", "diff", "--no-ext-diff", baseRef, headRef, "--")
+	diffBytes, err := runBoundedCommand(ctx, absRepoDir, maxDiffBytes, "git", "diff", "--no-ext-diff", baseRef, headRef, "--")
 	if err != nil {
 		return nil, fmt.Errorf("git diff failed (%s..%s): %w", baseRef, headRef, err)
 	}
@@ -213,6 +226,9 @@ func (a *Analyzer) AnalyzeGitDiff(repoDir, baseRef, headRef string) (*AnalysisRe
 	res := NewAnalysisResult(baseRef, headRef)
 
 	for _, fd := range fileDiffs {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("git diff analysis aborted: %w", err)
+		}
 		evalPath := fd.NewPath
 		if evalPath == "" {
 			evalPath = fd.OldPath
@@ -231,22 +247,29 @@ func (a *Analyzer) AnalyzeGitDiff(repoDir, baseRef, headRef string) (*AnalysisRe
 
 		var baseBytes []byte
 		if fd.OldPath != "" && !fd.IsNew && isSafeRelativePath(fd.OldPath) {
-			out, showErr := runBoundedCommand(absRepoDir, maxAnalyzedFileBytes, "git", "show", fmt.Sprintf("%s:%s", baseRef, fd.OldPath))
-			if showErr == nil {
+			out, showErr := runBoundedCommand(ctx, absRepoDir, maxAnalyzedFileBytes, "git", "show", fmt.Sprintf("%s:%s", baseRef, fd.OldPath))
+			if showErr != nil {
+				if ctx.Err() != nil || errors.Is(showErr, errCommandOutputExceeded) {
+					return nil, fmt.Errorf("git show %s:%s aborted: %w", baseRef, fd.OldPath, showErr)
+				}
+			} else {
 				baseBytes = out
 			}
 		}
 
 		var headBytes []byte
 		if fd.NewPath != "" && !fd.IsDeleted && isSafeRelativePath(fd.NewPath) {
-			out, showErr := runBoundedCommand(absRepoDir, maxAnalyzedFileBytes, "git", "show", fmt.Sprintf("%s:%s", headRef, fd.NewPath))
-			if showErr == nil {
-				headBytes = out
-			} else {
+			out, showErr := runBoundedCommand(ctx, absRepoDir, maxAnalyzedFileBytes, "git", "show", fmt.Sprintf("%s:%s", headRef, fd.NewPath))
+			if showErr != nil {
+				if ctx.Err() != nil || errors.Is(showErr, errCommandOutputExceeded) {
+					return nil, fmt.Errorf("git show %s:%s aborted: %w", headRef, fd.NewPath, showErr)
+				}
 				candidate := filepath.Join(absRepoDir, filepath.Clean(filepath.FromSlash(fd.NewPath)))
 				if data, errRead := readBoundedFile(candidate, maxAnalyzedFileBytes); errRead == nil {
 					headBytes = data
 				}
+			} else {
+				headBytes = out
 			}
 		}
 
@@ -353,9 +376,26 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func runBoundedCommand(dir string, maxBytes int64, name string, args ...string) ([]byte, error) {
-	cmd := exec.Command(name, args...)
+func runBoundedCommand(ctx context.Context, dir string, maxBytes int64, name string, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultGitCommandLimit)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	cmdCtx, cmdCancel := context.WithCancel(ctx)
+	defer cmdCancel()
+
+	cmd := exec.CommandContext(cmdCtx, name, args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 2 * time.Second
+	configureBoundedProcGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -367,12 +407,17 @@ func runBoundedCommand(dir string, maxBytes int64, name string, args ...string) 
 	}
 
 	data, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		cmdCancel()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("%w: %s output exceeded %d byte limit", errCommandOutputExceeded, name, maxBytes)
+	}
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return nil, readErr
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%s output exceeded %d byte limit", name, maxBytes)
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%s canceled or timed out: %w", name, ctx.Err())
 	}
 	if waitErr != nil {
 		return nil, fmt.Errorf("%w: %s", waitErr, strings.TrimSpace(stderr.String()))

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
 	"github.com/bonjoski/soulcaster/pkg/ux"
@@ -284,7 +287,10 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 		Stderr:          stderr,
 	}
 
-	res, err := wrapper.Wrap(cfg)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := wrapper.WrapContext(ctx, cfg)
 	if err != nil {
 		ffe := &ux.FixForwardError{
 			Tool:           "soulcaster",
@@ -424,10 +430,10 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		AttestationFromStdin: fromStdin,
 		AttestationData:      attestData,
 		BinaryPath:           binaryPath,
-		VerifySources:    *verifySources,
-		PublicKey:        *publicKey,
-		AllowUnsignedDev: *allowUnsignedDev,
-		CNSA2Strict:      *cnsa2Strict,
+		VerifySources:        *verifySources,
+		PublicKey:            *publicKey,
+		AllowUnsignedDev:     *allowUnsignedDev,
+		CNSA2Strict:          *cnsa2Strict,
 	}
 
 	res, err := verifier.Verify(opts)
@@ -546,7 +552,10 @@ func runVerifyPatch(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	res, err := verifier.VerifyPatch(opts)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	res, err := verifier.VerifyPatchContext(ctx, opts)
 	if err != nil {
 		ffe := &ux.FixForwardError{
 			Tool:           "soulcaster",

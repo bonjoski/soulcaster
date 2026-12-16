@@ -1,6 +1,7 @@
 package verifier
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 // PatchVerificationOptions configures the secondary vulnerability gate.
 type PatchVerificationOptions struct {
+	Context         context.Context
 	BaseRef         string
 	HeadRef         string
 	BaseFile        string
@@ -43,6 +45,17 @@ type PatchVerificationResult struct {
 // On failure: fails closed, shreds any stale attestation, and produces machine-readable diagnostic proof.
 // On success: emits an in-toto v1.0 Statement with predicate https://bonjoski.github.io/attestation/secondary-vulnerability-gate/v1.
 func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error) {
+	return VerifyPatchContext(opts.Context, opts)
+}
+
+// VerifyPatchContext executes differential AST security checks with context propagation.
+func VerifyPatchContext(ctx context.Context, opts PatchVerificationOptions) (*PatchVerificationResult, error) {
+	if ctx == nil {
+		ctx = opts.Context
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	workDir := opts.WorkDir
 	if workDir == "" {
 		var err error
@@ -86,7 +99,7 @@ func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error
 			subjectBytes = []byte(opts.HeadFile)
 		}
 	} else if opts.BaseRef != "" {
-		analysis, err = analyzer.AnalyzeGitDiff(workDir, opts.BaseRef, opts.HeadRef)
+		analysis, err = analyzer.AnalyzeGitDiffContext(ctx, workDir, opts.BaseRef, opts.HeadRef)
 		subjectName = fmt.Sprintf("git-diff-%s..%s", opts.BaseRef, opts.HeadRef)
 		subjectBytes = []byte(fmt.Sprintf("%s..%s", opts.BaseRef, opts.HeadRef))
 	} else {
@@ -95,6 +108,9 @@ func VerifyPatch(opts PatchVerificationOptions) (*PatchVerificationResult, error
 
 	if err != nil {
 		return nil, fmt.Errorf("differential AST analysis failed: %w", err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, fmt.Errorf("differential AST analysis aborted: %w", ctxErr)
 	}
 
 	res := &PatchVerificationResult{

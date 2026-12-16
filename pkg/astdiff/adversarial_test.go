@@ -1,8 +1,13 @@
 package astdiff
 
 import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Probing adversarial evasion: AI Agent attempts to fool auth check by dead-coding it with 'if false && isAuthorized(...)'
@@ -462,5 +467,69 @@ func TestAdversarialGitRefFlagInjectionBlocked(t *testing.T) {
 		if _, err := analyzer.AnalyzeGitDiff(tempDir, "HEAD", badRef); err == nil {
 			t.Errorf("Expected malicious headRef %q to be rejected, got nil", badRef)
 		}
+	}
+}
+
+func TestAdversarialAnalyzeGitDiffContext_BoundedTimeoutAndCancel(t *testing.T) {
+	analyzer := NewAnalyzer()
+	tempDir := t.TempDir()
+
+	// 1. Pre-canceled context must fail immediately without spawning git.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := analyzer.AnalyzeGitDiffContext(canceledCtx, tempDir, "HEAD~1", "HEAD"); err == nil {
+		t.Fatal("expected pre-canceled AnalyzeGitDiffContext to fail")
+	}
+
+	// 2. Bounded runBoundedCommand must terminate a hanging subprocess promptly when timeout expires.
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	timeoutCtx, tCancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer tCancel()
+
+	start := time.Now()
+	_, err := runBoundedCommand(timeoutCtx, tempDir, 4096, "sh", "-c", "sleep 30")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected runBoundedCommand to fail on context timeout")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("runBoundedCommand did not cancel hanging subprocess promptly: elapsed=%v", elapsed)
+	}
+
+	// 3. Fail closed when git diff succeeds on a real git repo but context is canceled before/during git show.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git unavailable")
+	}
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		if out, gErr := c.CombinedOutput(); gErr != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, gErr, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	goFile := filepath.Join(repo, "auth.go")
+	if err := os.WriteFile(goFile, []byte("package auth\nfunc Handle(ok bool) { if !ok { return } }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "auth.go")
+	runGit("commit", "-m", "base")
+	if err := os.WriteFile(goFile, []byte("package auth\nfunc Handle(ok bool) {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "auth.go")
+	runGit("commit", "-m", "head")
+
+	// Use an already-expired deadline that expires immediately; AnalyzeGitDiffContext must fail closed.
+	expiredCtx, expCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expCancel()
+	if res, err := analyzer.AnalyzeGitDiffContext(expiredCtx, repo, "HEAD~1", "HEAD"); err == nil {
+		t.Fatalf("FAIL-OPEN: expected expired context to fail closed, got res=%+v", res)
 	}
 }

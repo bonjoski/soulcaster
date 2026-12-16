@@ -2,6 +2,7 @@ package wrapper
 
 import (
 	"bytes"
+	"context"
 	"crypto/mldsa"
 	"errors"
 	"fmt"
@@ -20,8 +21,9 @@ import (
 )
 
 const (
-	maxSourceFileSize = 128 << 20 // 128 MiB per source file guard
-	maxBinaryFileSize = 2 << 30   // 2 GiB safety cap for compiled output binaries
+	maxSourceFileSize       = 128 << 20 // 128 MiB per source file guard
+	maxBinaryFileSize       = 2 << 30   // 2 GiB safety cap for compiled output binaries
+	defaultWrapBuildTimeout = 15 * time.Minute
 )
 
 var defaultSourceExtensions = map[string]bool{
@@ -118,6 +120,8 @@ type Config struct {
 	Stdout          io.Writer
 	Stderr          io.Writer
 	Env             []string
+	Context         context.Context
+	Timeout         time.Duration
 }
 
 // Result summarizes the execution and attestation generation.
@@ -148,6 +152,30 @@ type FileRecord struct {
 // Wrap runs the build command inside an isolated read-only source snapshot,
 // enforces a clean-room compiler environment, and emits an in-toto SLSA attestation.
 func Wrap(cfg Config) (*Result, error) {
+	return WrapContext(cfg.Context, cfg)
+}
+
+// WrapContext runs the build command with bounded context cancellation and timeout enforcement.
+func WrapContext(ctx context.Context, cfg Config) (*Result, error) {
+	if ctx == nil {
+		ctx = cfg.Context
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultWrapBuildTimeout)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("build execution canceled before start: %w", err)
+	}
+
 	if len(cfg.Command) == 0 {
 		return nil, errors.New("empty build command provided")
 	}
@@ -261,11 +289,13 @@ func Wrap(cfg Config) (*Result, error) {
 	cmdEnv, envMap := buildCleanEnvironment(cfg.Env, cfg.Hermetic, goCacheDir)
 	execArgs := prepareExecCommand(cfg.Command, absWorkDir, absOutput)
 
-	// 6. Execute compiler inside the read-only staged snapshot.
+	// 6. Execute compiler inside the read-only staged snapshot with bounded context.
 	startTime := time.Now().UTC()
-	cmd := exec.Command(execArgs[0], execArgs[1:]...)
+	cmd := exec.CommandContext(ctx, execArgs[0], execArgs[1:]...)
 	cmd.Dir = stageDir
 	cmd.Env = cmdEnv
+	cmd.WaitDelay = 2 * time.Second
+	configureBoundedProcGroup(cmd)
 	if cfg.Stdout != nil {
 		cmd.Stdout = cfg.Stdout
 	} else {
@@ -280,6 +310,10 @@ func Wrap(cfg Config) (*Result, error) {
 	runErr := cmd.Run()
 	finishTime := time.Now().UTC()
 	execDuration := finishTime.Sub(startTime)
+
+	if runErr != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("build execution canceled or timed out: %w", ctx.Err())
+	}
 
 	exitCode := 0
 	if runErr != nil {
