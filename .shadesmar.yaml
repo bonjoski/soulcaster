@@ -1,0 +1,15 @@
+controls:
+  - match: ReadRegularNoFollow
+    badge: fs_confinement
+  - match: writeReceiptSafely
+    badge: fs_confinement
+  - match: buildCleanEnvironment
+    badge: env_confinement
+  - match: containsBlockedLinkerDirective
+    badge: input_validation
+  - match: IsWithinDir
+    badge: input_validation
+  - match: epvp.decodePolicyObject
+    badge: input_validation
+  - match: epvp.checkUnknownAndRequired
+    badge: input_validation
