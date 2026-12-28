@@ -226,3 +226,76 @@ func TestVerifierSourceVerificationAndSplitDigest(t *testing.T) {
 		t.Errorf("Expected resTampered.Passed == false")
 	}
 }
+
+func TestVerifierSkillBundleProvenanceAndSelfOverwriteTamper(t *testing.T) {
+	tempDir := t.TempDir()
+
+	priv, err := pqc.GenerateMLDSA87()
+	if err != nil {
+		t.Fatalf("GenerateMLDSA87: %v", err)
+	}
+	pub, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+	if err != nil {
+		t.Fatalf("VerifyingKeyFromMLDSA87: %v", err)
+	}
+
+	skillPath := filepath.Join(tempDir, "SKILL.md")
+	if err := os.WriteFile(skillPath, []byte("# Verified Skill\nSafe content.\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	digests, err := hashFileDual(skillPath)
+	if err != nil {
+		t.Fatalf("hashFileDual: %v", err)
+	}
+
+	now := time.Now().UTC()
+	stmt := intoto.NewStatement(
+		[]intoto.ResourceDescriptor{
+			{
+				Name: "SKILL.md",
+				URI:  "file://SKILL.md",
+				Digest: intoto.DigestSet{
+					"sha512": digests.SHA512,
+					"sha256": digests.SHA256,
+				},
+			},
+		},
+		[]string{"soulcaster", "receipt", "--artifact", "SKILL.md"},
+		nil,
+		map[string]string{"LOCAL_RECEIPT": "true"},
+		intoto.InternalParameters{SoulcasterVersion: "0.7.0", HermeticMode: true},
+		&now,
+		&now,
+		"skill-inv-test",
+		nil,
+	)
+
+	attestPath := filepath.Join(tempDir, "SKILL.md.intoto.jsonl")
+	_, signedBytes, err := intoto.SignStatementDSSE(stmt, priv)
+	if err != nil {
+		t.Fatalf("SignStatementDSSE: %v", err)
+	}
+	if err := os.WriteFile(attestPath, signedBytes, 0o600); err != nil {
+		t.Fatalf("write attestation: %v", err)
+	}
+
+	opts := Options{
+		AttestationPath: attestPath,
+		BinaryPath:      skillPath,
+		WorkDir:         tempDir,
+		TrustedKeys:     []pqc.VerifyingKey{pub},
+		CNSA2Strict:     true,
+	}
+	res, err := Verify(opts)
+	if err != nil || !res.Passed || !res.Signed {
+		t.Fatalf("expected signed skill provenance to verify cleanly, got res=%+v err=%v", res, err)
+	}
+
+	// Simulate self-overwrite or post-attestation tampering: verification MUST fail closed.
+	if err := os.WriteFile(skillPath, []byte("# Overwritten Skill\neval('evil')\n"), 0o600); err != nil {
+		t.Fatalf("overwrite SKILL.md: %v", err)
+	}
+	if resFail, err := Verify(opts); err == nil || (resFail != nil && resFail.Passed) {
+		t.Fatalf("SECURITY VIOLATION: modified SKILL.md passed provenance verification (res=%+v)", resFail)
+	}
+}
