@@ -24,8 +24,9 @@
   - `soulcaster completion <bash|zsh|fish>` & `soulcaster version [--json] [-q]`
 
 ## Exit Codes
-- `0`: ok | `1`: build/runtime error | `2`: usage/flag error | `10`: signature, tamper, or CNSA 2.0 policy denial.
+- `0`: ok | `1`: build/runtime error | `2`: usage/flag error | `10`: signature, tamper, CNSA 2.0, or `BONJOSKI_POLICY_SOULCASTER` policy denial.
 
 ## Key Files & Paths
 - Attestation Output: `<binary>.intoto.jsonl` (written atomically via `os.OpenRoot`)
+- Environment Policy: `BONJOSKI_POLICY_SOULCASTER` (fail-closed `<=64 KiB` startup EPVP policy enforcing `allowed_compilers`, `hermetic_network_isolation`, `strip_host_paths` on `wrap`/`run`, and `slsa_level` L4 signing/verify rules; exit `10` redacted error; `help`/`version`/`doctor`/`policy manifest|validate|help` and 2-arg `<cmd> --help` exempt).
 - Documentation: README.md & AGENTS.md

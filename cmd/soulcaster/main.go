@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/bonjoski/soulcaster/pkg/epvp"
 	"github.com/bonjoski/soulcaster/pkg/intoto"
 	"github.com/bonjoski/soulcaster/pkg/ux"
 	"github.com/bonjoski/soulcaster/pkg/verifier"
@@ -29,10 +31,89 @@ func main() {
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
+func isPolicyExemptCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	cmd := args[0]
+	var sub string
+	if len(args) > 1 {
+		sub = args[1]
+	}
+	switch cmd {
+	case "help", "-h", "-help", "--help", "version", "-v", "-version", "--version", "doctor":
+		return true
+	case "policy":
+		return sub == "manifest" || sub == "validate" || sub == "help" || sub == "-h" || sub == "-help" || sub == "--help"
+	}
+	if len(args) == 2 && (sub == "-h" || sub == "-help" || sub == "--help") {
+		switch cmd {
+		case "wrap", "run", "receipt", "inspect", "verify", "verify-patch", "verify-variant", "explain", "completion":
+			return true
+		}
+	}
+	return false
+}
+
+func renderInvalidPolicyError(args []string, stderr io.Writer, pErr error) int {
+	field := "$"
+	var pe *epvp.PolicyError
+	if errors.As(pErr, &pe) && pe.Field != "" {
+		field = pe.Field
+	}
+	ffe := &ux.FixForwardError{
+		Tool:           "soulcaster",
+		Code:           "SOULCASTER_POLICY_INVALID",
+		EnvVar:         epvp.PolicyEnvVar,
+		Field:          field,
+		Summary:        ux.SanitizeSingleLine(pErr.Error()),
+		RemediationCmd: "soulcaster policy validate --stdin",
+		WhyOneLiner:    "BONJOSKI_POLICY_SOULCASTER failed fail-closed PPMS v1 schema validation at startup.",
+		ExitCode:       ux.ExitPolicyDeny,
+	}
+	_ = ffe.Render(stderr, resolveJSONFlag(args, defaultJSONOutput()), resolveBoolFlag(args, "why"))
+	return ux.ExitPolicyDeny
+}
+
+func renderPolicyBlockError(stderr io.Writer, code string, pErr error, why string, asJSON, showWhy bool) int {
+	field := "$"
+	var pe *epvp.PolicyError
+	if errors.As(pErr, &pe) && pe.Field != "" {
+		field = pe.Field
+	}
+	ffe := &ux.FixForwardError{
+		Tool:           "soulcaster",
+		Code:           code,
+		EnvVar:         epvp.PolicyEnvVar,
+		Field:          field,
+		Summary:        ux.SanitizeSingleLine(pErr.Error()),
+		RemediationCmd: "soulcaster policy validate --stdin",
+		WhyOneLiner:    why,
+		ExitCode:       ux.ExitPolicyDeny,
+	}
+	_ = ffe.Render(stderr, asJSON, showWhy)
+	return ux.ExitPolicyDeny
+}
+
+func startupPolicyPreflight(args []string, stderr io.Writer) (epvp.Policy, bool, int) {
+	if isPolicyExemptCommand(args) {
+		return epvp.DefaultPolicy(), false, 0
+	}
+	pol, active, pErr := epvp.LoadFromEnv()
+	if pErr != nil {
+		return epvp.Policy{}, false, renderInvalidPolicyError(args, stderr, pErr)
+	}
+	return pol, active, 0
+}
+
 func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return ux.ExitOK
+	}
+	epvpPol, epvpActive, preCode := startupPolicyPreflight(args, stderr)
+	if preCode != 0 {
+		return preCode
 	}
 
 	command := args[0]
@@ -40,7 +121,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	switch command {
 	case "wrap", "run":
-		return runWrap(rest, stdout, stderr)
+		return runWrapWithPolicy(rest, stdout, stderr, epvpPol, epvpActive)
 	case "receipt":
 		return runReceipt(rest, stdout, stderr)
 	case "inspect":
@@ -54,7 +135,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "policy":
 		return runPolicyIO(rest, stdin, stdout, stderr)
 	case "verify":
-		return runVerify(rest, stdin, stdout, stderr)
+		return runVerifyWithPolicy(rest, stdin, stdout, stderr, epvpPol, epvpActive)
 	case "verify-patch":
 		return runVerifyPatch(rest, stdout, stderr)
 	case "verify-variant":
@@ -161,6 +242,14 @@ func runVersion(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWrap(args []string, stdout, stderr io.Writer) int {
+	pol, active, code := startupPolicyPreflight(append([]string{"wrap"}, args...), stderr)
+	if code != 0 {
+		return code
+	}
+	return runWrapWithPolicy(args, stdout, stderr, pol, active)
+}
+
+func runWrapWithPolicy(args []string, stdout, stderr io.Writer, epvpPol epvp.Policy, epvpActive bool) int {
 	splitIdx := -1
 	for i, arg := range args {
 		if arg == "--" {
@@ -215,6 +304,20 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 		}
 		_ = ffe.Render(stderr, *asJSON, *showWhy)
 		return ux.ExitUsageErr
+	}
+
+	if epvpActive {
+		pinnedCompiler, cErr := epvpPol.ResolveAllowedCompiler(buildCmd[0])
+		if cErr != nil {
+			return renderPolicyBlockError(stderr, "SOULCASTER_POLICY_COMPILER_BLOCKED", cErr, "BONJOSKI_POLICY_SOULCASTER allowed_compilers restricts trusted compiler binaries.", *asJSON, *showWhy)
+		}
+		buildCmd = append([]string{pinnedCompiler}, buildCmd[1:]...)
+		if hErr := epvpPol.CheckHermeticMode(*hermetic); hErr != nil {
+			return renderPolicyBlockError(stderr, "SOULCASTER_POLICY_HERMETIC_REQUIRED", hErr, "BONJOSKI_POLICY_SOULCASTER requires hermetic builds.", *asJSON, *showWhy)
+		}
+		if sErr := epvpPol.CheckSigningPolicy(*sign); sErr != nil {
+			return renderPolicyBlockError(stderr, "SOULCASTER_POLICY_SIGNING_REQUIRED", sErr, "BONJOSKI_POLICY_SOULCASTER SLSA_BUILD_LEVEL_4 requires --sign.", *asJSON, *showWhy)
+		}
 	}
 
 	if *dryRun {
@@ -282,6 +385,7 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 		OutputBinary:    *outputBinary,
 		AttestationPath: *attestationPath,
 		Hermetic:        *hermetic,
+		StripHostPaths:  epvpActive && epvpPol.StripHostPaths,
 		Sign:            *sign,
 		SigningKey:      *signingKey,
 		Version:         version.Version,
@@ -344,6 +448,14 @@ func runWrap(args []string, stdout, stderr io.Writer) int {
 }
 
 func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	pol, active, code := startupPolicyPreflight(append([]string{"verify"}, args...), stderr)
+	if code != 0 {
+		return code
+	}
+	return runVerifyWithPolicy(args, stdin, stdout, stderr, pol, active)
+}
+
+func runVerifyWithPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer, epvpPol epvp.Policy, epvpActive bool) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	attestationPath := fs.String("attestation", "", "Path to in-toto SLSA attestation file (or '-' for stdin)")
 	verifySources := fs.Bool("verify-sources", false, "Also verify local source file hashes match attestation")
@@ -391,6 +503,12 @@ func runVerify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		_ = ffe.Render(stderr, *asJSON, *showWhy)
 		return ux.ExitUsageErr
+	}
+
+	if epvpActive {
+		if uErr := epvpPol.CheckVerifyUnsignedAllowed(*allowUnsignedDev); uErr != nil {
+			return renderPolicyBlockError(stderr, "SOULCASTER_POLICY_UNSIGNED_DENIED", uErr, "BONJOSKI_POLICY_SOULCASTER SLSA_BUILD_LEVEL_4 forbids --allow-unsigned-dev.", *asJSON, *showWhy)
+		}
 	}
 
 	attest := *attestationPath

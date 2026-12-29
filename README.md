@@ -186,3 +186,5 @@ soulcaster policy manifest
 # Validate an EPVP v1 policy envelope via stdin (exits 0 if valid, 1 if invalid)
 echo '{"protocol_version":"1.0","tool":"soulcaster","policy":{"slsa_level":"SLSA_BUILD_LEVEL_3","in_toto_provenance":true}}' | soulcaster policy validate --stdin
 ```
+
+Set `BONJOSKI_POLICY_SOULCASTER` to enforce an EPVP policy block fail-closed at startup across operational subcommands (exit `10` with redacted UB-CLI-v2 output, JSON with `--json` or `SOULCASTER_OUTPUT=json`, on invalid or oversized `>64 KiB` policies; enforces `allowed_compilers` [absolute non-whitespace paths; empty list denies all; leaf symlinks must resolve inside `allowed_compilers`, so on macOS Homebrew list the resolved Cellar binary target], `hermetic_network_isolation`, `strip_host_paths` [`-trimpath` on `go build` plus `internalParameters.workingDir`/`compilerPath` scrubbing on `wrap`/`run`], and `slsa_level` L4 signing / unsigned-verify restrictions; `help`, `version`, `doctor`, `policy manifest|validate|help`, and exact 2-arg `<cmd> -h|--help` remain exempt).

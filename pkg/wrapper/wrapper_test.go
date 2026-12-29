@@ -156,3 +156,45 @@ exit 0
 		t.Errorf("Expected error to mention TOCTOU violation, got: %v", err)
 	}
 }
+
+func TestEnforceGoTrimpath_AndStripHostPaths(t *testing.T) {
+	args, err := enforceGoTrimpath([]string{"go", "build", "-o", "app", "."})
+	if err != nil || len(args) < 3 || args[2] != "-trimpath" {
+		t.Fatalf("expected -trimpath injected, got args=%v err=%v", args, err)
+	}
+	if _, err := enforceGoTrimpath([]string{"go", "build", "-trimpath=false", "."}); err == nil {
+		t.Fatalf("expected -trimpath=false rejected")
+	}
+	if _, err := enforceGoTrimpath([]string{"go", "build", "--trimpath=false", "."}); err == nil {
+		t.Fatalf("expected --trimpath=false rejected")
+	}
+	if _, err := enforceGoTrimpath([]string{"go", "-C", "/tmp", "build", "."}); err == nil {
+		t.Fatalf("expected go -C rejected")
+	}
+
+	dir := t.TempDir()
+	src := "package main\nfunc main() {}\n"
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/trim\ngo 1.24\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	outBin := filepath.Join(dir, "trimapp")
+	res, err := Wrap(Config{
+		Command:        []string{"go", "build", "-o", outBin, "."},
+		WorkDir:        dir,
+		OutputBinary:   outBin,
+		Hermetic:       true,
+		StripHostPaths: true,
+	})
+	if err != nil {
+		t.Fatalf("Wrap StripHostPaths failed: %v", err)
+	}
+	if res.Statement.Predicate.BuildDefinition.InternalParameters.WorkingDir != "<stripped>" {
+		t.Fatalf("expected WorkingDir='<stripped>', got %q", res.Statement.Predicate.BuildDefinition.InternalParameters.WorkingDir)
+	}
+	if filepath.IsAbs(res.Statement.Predicate.BuildDefinition.InternalParameters.CompilerPath) {
+		t.Fatalf("expected CompilerPath basename only, got %q", res.Statement.Predicate.BuildDefinition.InternalParameters.CompilerPath)
+	}
+}

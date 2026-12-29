@@ -114,6 +114,7 @@ type Config struct {
 	AttestationPath string
 	Hermetic        bool
 	NetworkIsolated bool
+	StripHostPaths  bool
 	Sign            bool
 	SigningKey      string
 	Version         string
@@ -288,6 +289,13 @@ func WrapContext(ctx context.Context, cfg Config) (*Result, error) {
 
 	cmdEnv, envMap := buildCleanEnvironment(cfg.Env, cfg.Hermetic, goCacheDir)
 	execArgs := prepareExecCommand(cfg.Command, absWorkDir, absOutput)
+	if cfg.StripHostPaths {
+		var tpErr error
+		execArgs, tpErr = enforceGoTrimpath(execArgs)
+		if tpErr != nil {
+			return nil, tpErr
+		}
+	}
 
 	// 6. Execute compiler inside the read-only staged snapshot with bounded context.
 	startTime := time.Now().UTC()
@@ -418,10 +426,18 @@ func WrapContext(ctx context.Context, cfg Config) (*Result, error) {
 		},
 	}
 
+	recordedWorkDir := absWorkDir
+	recordedCompiler := compilerPath
+	if cfg.StripHostPaths {
+		recordedWorkDir = "<stripped>"
+		if compilerPath != "" {
+			recordedCompiler = filepath.Base(compilerPath)
+		}
+	}
 	internalParams := intoto.InternalParameters{
 		SoulcasterVersion: version,
-		WorkingDir:        absWorkDir,
-		CompilerPath:      compilerPath,
+		WorkingDir:        recordedWorkDir,
+		CompilerPath:      recordedCompiler,
 		CompilerDigest:    compilerDigest,
 		HermeticMode:      cfg.Hermetic,
 		HermeticityTier:   hermeticityTier,
@@ -644,6 +660,43 @@ func buildCleanEnvironment(extraEnv []string, hermetic bool, goCacheDir string) 
 		recorded["HERMETIC_BUILD"] = "true"
 	}
 	return cmdEnv, recorded
+}
+
+func enforceGoTrimpath(execArgs []string) ([]string, error) {
+	if len(execArgs) < 2 || filepath.Base(execArgs[0]) != "go" {
+		return execArgs, nil
+	}
+	subIdx := 1
+	for subIdx < len(execArgs) {
+		tok := execArgs[subIdx]
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			break
+		}
+		if tok == "-C" || tok == "--C" || strings.HasPrefix(tok, "-C=") || strings.HasPrefix(tok, "--C=") {
+			return nil, errors.New("go -C directory switching is disallowed when strip_host_paths is enabled")
+		}
+		subIdx++
+	}
+	if subIdx >= len(execArgs) || execArgs[subIdx] != "build" {
+		return execArgs, nil
+	}
+	for i := subIdx + 1; i < len(execArgs); i++ {
+		a := execArgs[i]
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "-trimpath=") || strings.HasPrefix(a, "--trimpath=") {
+			val := a[strings.IndexByte(a, '=')+1:]
+			if val != "true" && val != "1" {
+				return nil, fmt.Errorf("disabling -trimpath (%q) is disallowed when strip_host_paths is enabled", a)
+			}
+		}
+	}
+	out := make([]string, 0, len(execArgs)+1)
+	out = append(out, execArgs[:subIdx+1]...)
+	out = append(out, "-trimpath")
+	out = append(out, execArgs[subIdx+1:]...)
+	return out, nil
 }
 
 func prepareExecCommand(cmd []string, absWorkDir, absOutput string) []string {
