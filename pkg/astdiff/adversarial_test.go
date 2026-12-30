@@ -533,3 +533,34 @@ func TestAdversarialAnalyzeGitDiffContext_BoundedTimeoutAndCancel(t *testing.T) 
 		t.Fatalf("FAIL-OPEN: expected expired context to fail closed, got res=%+v", res)
 	}
 }
+
+func TestRunBoundedCommand_AllowlistsEnvAndDisablesPrompts(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	t.Setenv("SOULCASTER_SECRET_LEAK_CANARY", "TOP_SECRET_CANARY_VALUE")
+	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil-gitconfig")
+	out, err := runBoundedCommand(context.Background(), t.TempDir(), 8192, "sh", "-c", "printf '%s|%s|%s' \"$SOULCASTER_SECRET_LEAK_CANARY\" \"$GIT_CONFIG_GLOBAL\" \"$GIT_TERMINAL_PROMPT\"")
+	if err != nil {
+		t.Fatalf("runBoundedCommand failed: %v", err)
+	}
+	if string(out) != "||0" {
+		t.Fatalf("unexpected child env (leaked ambient or missing GIT_TERMINAL_PROMPT=0): got %q", string(out))
+	}
+}
+
+func TestRunBoundedCommand_KillsTERMResistantProcessGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := runBoundedCommand(ctx, t.TempDir(), 4096, "sh", "-c", "trap '' TERM; (trap '' TERM; sleep 30) & wait")
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SIGTERM-resistant grandchild delayed exit beyond 2s: %v", elapsed)
+	}
+}

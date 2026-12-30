@@ -1,14 +1,13 @@
 package intoto
 
 import (
-	"bufio"
-	"bytes"
 	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 
+	kitdsse "github.com/bonjoski/kit/dsse"
 	"github.com/bonjoski/soulcaster/pkg/pqc"
 )
 
@@ -39,14 +38,9 @@ type VerifyDSSEOptions struct {
 	CNSA2Strict bool
 }
 
-// ComputePAE constructs the DSSEv1 Pre-Authentication Encoding byte slice:
-// "DSSEv1 " + len(payloadType) + " " + payloadType + " " + len(payload) + " " + payload
+// ComputePAE constructs the DSSEv1 Pre-Authentication Encoding byte slice via github.com/bonjoski/kit/dsse.
 func ComputePAE(payloadType string, payload []byte) []byte {
-	prefix := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	out := make([]byte, len(prefix)+len(payload))
-	copy(out, prefix)
-	copy(out[len(prefix):], payload)
-	return out
+	return kitdsse.ComputePAE(payloadType, payload)
 }
 
 // KeyIDForPublicKey returns a deterministic 128-bit lowercase hex SHA-512 key identifier.
@@ -204,30 +198,9 @@ func VerifyDSSEWithOptions(data []byte, opts VerifyDSSEOptions) (*Statement, str
 	return stmt, matchedKeyID, nil
 }
 
-// SingleNonEmptyLine extracts the sole non-empty JSONL line from data, failing closed if empty
-// or if multiple non-empty lines are present (preventing multi-line JSONL smuggling).
+// SingleNonEmptyLine extracts the sole non-empty JSONL line from data via github.com/bonjoski/kit/dsse.
 func SingleNonEmptyLine(data []byte) ([]byte, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 64*1024), maxDSSEBytes+1024)
-	var first []byte
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		if len(first) > 0 {
-			return nil, errors.New("attestation JSONL contains multiple non-empty lines (single statement required)")
-		}
-		first = make([]byte, len(line))
-		copy(first, line)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan attestation JSONL: %w", err)
-	}
-	if len(first) == 0 {
-		return nil, errors.New("empty attestation JSONL")
-	}
-	return first, nil
+	return kitdsse.SingleNonEmptyLine(data, maxDSSEBytes)
 }
 
 // ParseMLDSA87PrivateKey loads an ML-DSA-87 private key from a file path, PEM block, or 32-byte seed.

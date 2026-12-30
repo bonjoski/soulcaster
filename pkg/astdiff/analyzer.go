@@ -7,11 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
+
+	kitproc "github.com/bonjoski/kit/proc"
 )
 
 const (
@@ -392,10 +393,17 @@ func runBoundedCommand(ctx context.Context, dir string, maxBytes int64, name str
 	cmdCtx, cmdCancel := context.WithCancel(ctx)
 	defer cmdCancel()
 
-	cmd := exec.CommandContext(cmdCtx, name, args...)
-	cmd.Dir = dir
-	cmd.WaitDelay = 2 * time.Second
-	configureBoundedProcGroup(cmd)
+	cmd, err := kitproc.Command(cmdCtx, name, args, kitproc.Options{
+		Dir:          dir,
+		EnvAllowlist: kitproc.DefaultEnvAllowlist(),
+		ExtraEnv:     []string{"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="},
+		WaitDelay:    2 * time.Second,
+		Setpgid:      true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	setKillGroupCancel(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

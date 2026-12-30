@@ -341,3 +341,32 @@ func TestAdversarialWrapContext_BoundedTimeoutTerminatesHangingBuild(t *testing.
 		t.Fatal("expected WrapContext to fail immediately on pre-canceled context")
 	}
 }
+
+func TestWrapContext_KillsTERMResistantProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX trap test")
+	}
+	workDir := t.TempDir()
+	outBin := filepath.Join(workDir, "out-term")
+	pgScript := filepath.Join(workDir, "term-ignore-cc.sh")
+	if err := os.WriteFile(pgScript, []byte("#!/bin/sh\ntrap '' TERM\n(trap '' TERM; sleep 30) &\nwait\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pgCtx, pgCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer pgCancel()
+	start := time.Now()
+	_, err := WrapContext(pgCtx, Config{
+		Command:      []string{pgScript},
+		WorkDir:      workDir,
+		OutputBinary: outBin,
+		Hermetic:     true,
+		Stdout:       &bytes.Buffer{},
+		Stderr:       &bytes.Buffer{},
+	})
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SIGTERM-resistant compiler grandchild survived too long: %v", elapsed)
+	}
+}

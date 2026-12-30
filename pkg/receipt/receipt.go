@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
+	kitfsconfine "github.com/bonjoski/kit/fsconfine"
+	kitintegrity "github.com/bonjoski/kit/integrity"
+	kitproc "github.com/bonjoski/kit/proc"
 	"github.com/bonjoski/soulcaster/pkg/intoto"
 	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/bonjoski/soulcaster/pkg/ux"
@@ -317,166 +318,17 @@ func VerifyReceiptWithOptions(receiptPath, artifactPath string, cnsa2Strict bool
 	return stmt, nil
 }
 
-// hashArtifactNoFollow computes paired SHA-512 and SHA-256 digests of a regular file using
-// os.OpenRoot + O_NOFOLLOW and Lstat/Fstat inode verification so symlink swaps fail closed.
-func hashArtifactNoFollow(path string) (pqc.DualDigests, int64, error) {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return pqc.DualDigests{}, 0, fmt.Errorf("failed to resolve artifact path: %w", err)
+func mapReceiptFSConfineErr(err error) error {
+	if err == nil {
+		return nil
 	}
-	absPath = filepath.Clean(absPath)
-
-	// Pre-check Lstat on target path to give an explicit symlink error even before opening root.
-	linfo, err := os.Lstat(absPath)
-	if err != nil {
-		return pqc.DualDigests{}, 0, fmt.Errorf("artifact not accessible: %w", err)
+	if errors.Is(err, kitfsconfine.ErrSymlink) || errors.Is(err, kitfsconfine.ErrFileReplaced) || isSymlinkOpenErr(err) {
+		return fmt.Errorf("%w: %w", ErrSymlinkArtifact, err)
 	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, filepath.Base(absPath))
+	if errors.Is(err, kitfsconfine.ErrNotRegular) {
+		return fmt.Errorf("%w: %w", ErrNonRegularArtifact, err)
 	}
-	if !linfo.Mode().IsRegular() {
-		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, filepath.Base(absPath))
-	}
-
-	parentDir := filepath.Dir(absPath)
-	baseName := filepath.Base(absPath)
-
-	root, err := os.OpenRoot(parentDir)
-	if err != nil {
-		return pqc.DualDigests{}, 0, fmt.Errorf("failed to open artifact root directory: %w", err)
-	}
-	defer root.Close()
-
-	rootLinfo, err := root.Lstat(baseName)
-	if err != nil {
-		return pqc.DualDigests{}, 0, fmt.Errorf("artifact stat failed inside root: %w", err)
-	}
-	if rootLinfo.Mode()&os.ModeSymlink != 0 {
-		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, baseName)
-	}
-	if !rootLinfo.Mode().IsRegular() {
-		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, baseName)
-	}
-
-	f, err := openRegularNoFollow(root, baseName)
-	if err != nil {
-		if isSymlinkOpenErr(err) {
-			return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q refused by O_NOFOLLOW", ErrSymlinkArtifact, baseName)
-		}
-		return pqc.DualDigests{}, 0, fmt.Errorf("failed to open artifact: %w", err)
-	}
-	defer f.Close()
-
-	finfo, err := f.Stat()
-	if err != nil {
-		return pqc.DualDigests{}, 0, fmt.Errorf("failed to fstat opened artifact: %w", err)
-	}
-	if !finfo.Mode().IsRegular() {
-		return pqc.DualDigests{}, 0, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, baseName)
-	}
-	if !os.SameFile(rootLinfo, finfo) {
-		return pqc.DualDigests{}, 0, fmt.Errorf("%w: file identity changed between lstat and open (TOCTOU)", ErrSymlinkArtifact)
-	}
-
-	digests, n, err := pqc.HashReaderDual(f, maxArtifactBytes)
-	if err != nil {
-		return pqc.DualDigests{}, n, fmt.Errorf("failed to hash artifact: %w", err)
-	}
-
-	return digests, n, nil
-}
-
-func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	linfo, err := os.Lstat(absPath)
-	if err != nil {
-		return nil, err
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: %q is a symbolic link", ErrSymlinkArtifact, filepath.Base(absPath))
-	}
-	if !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q is not a regular file", ErrNonRegularArtifact, filepath.Base(absPath))
-	}
-
-	root, err := os.OpenRoot(filepath.Dir(absPath))
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-
-	f, err := openRegularNoFollow(root, filepath.Base(absPath))
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum allowed size (%d bytes)", filepath.Base(absPath), maxBytes)
-	}
-	return data, nil
-}
-
-func writeReceiptSafely(outPath string, data []byte) error {
-	if linfo, err := os.Lstat(outPath); err == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: output path %q is a symbolic link", ErrSymlinkArtifact, filepath.Base(outPath))
-		}
-		if linfo.IsDir() {
-			return fmt.Errorf("%w: output path %q is a directory", ErrNonRegularArtifact, filepath.Base(outPath))
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("failed to inspect output path: %w", err)
-	}
-
-	parentDir := filepath.Dir(outPath)
-	if err := os.MkdirAll(parentDir, 0755); err != nil {
-		return fmt.Errorf("failed to create output directory: %w", err)
-	}
-
-	tmp, err := os.CreateTemp(parentDir, ".soulcaster-receipt-*.tmp")
-	if err != nil {
-		return fmt.Errorf("failed to create temporary receipt file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if tmpName != "" {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to write receipt: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to sync receipt: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("failed to close receipt: %w", err)
-	}
-	if err := os.Chmod(tmpName, 0644); err != nil {
-		return fmt.Errorf("failed to set receipt permissions: %w", err)
-	}
-
-	// Re-check target immediately before rename to guard against symlink race
-	if linfo, err := os.Lstat(outPath); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: output path %q became a symbolic link", ErrSymlinkArtifact, filepath.Base(outPath))
-	}
-
-	if err := os.Rename(tmpName, outPath); err != nil {
-		return fmt.Errorf("failed to move receipt into place: %w", err)
-	}
-	tmpName = ""
-	return nil
+	return err
 }
 
 func isSymlinkOpenErr(err error) bool {
@@ -488,6 +340,31 @@ func isSymlinkOpenErr(err error) bool {
 		strings.Contains(msg, "eloop") ||
 		strings.Contains(msg, "symlink") ||
 		strings.Contains(msg, "escapes from parent")
+}
+
+// hashArtifactNoFollow computes paired SHA-512 and SHA-256 digests of a regular file using
+// kit/integrity.HashFile (os.OpenRoot + O_NOFOLLOW + os.SameFile).
+func hashArtifactNoFollow(path string) (pqc.DualDigests, int64, error) {
+	digests, n, err := kitintegrity.HashFile(path, maxArtifactBytes)
+	if err != nil {
+		return pqc.DualDigests{}, n, mapReceiptFSConfineErr(err)
+	}
+	return digests, n, nil
+}
+
+func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
+	data, err := kitfsconfine.ReadConfinedFileBounded(path, maxBytes)
+	if err != nil {
+		return nil, mapReceiptFSConfineErr(err)
+	}
+	return data, nil
+}
+
+func writeReceiptSafely(outPath string, data []byte) error {
+	if err := kitfsconfine.WriteConfinedFileAtomic(outPath, data, 0o644); err != nil {
+		return mapReceiptFSConfineErr(err)
+	}
+	return nil
 }
 
 // collectLocalGitMetadata reads local git HEAD commit, branch, and dirty status
@@ -509,21 +386,25 @@ func collectLocalGitMetadata(workDir string) GitMetadata {
 
 	if status, err := runLocalGit(ctx, workDir, "status", "--porcelain"); err == nil {
 		meta.Dirty = strings.TrimSpace(status) != ""
+	} else if errors.Is(err, kitproc.ErrOutputTooLarge) {
+		// Fail closed on truncated status output so large dirty workspaces never emit gitDirty=false.
+		meta.Dirty = true
 	}
 
 	return meta
 }
 
 func runLocalGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	// Prevent git from touching network or interactive prompts.
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=")
-	out, err := cmd.Output()
+	res, err := kitproc.Run(ctx, "git", args, kitproc.Options{
+		Dir:            dir,
+		EnvAllowlist:   kitproc.DefaultEnvAllowlist(),
+		ExtraEnv:       []string{"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="},
+		MaxStdoutBytes: 1 << 20,
+	})
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(res.Stdout)), nil
 }
 
 func isHexSHA(s string) bool {

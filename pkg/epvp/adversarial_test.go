@@ -188,6 +188,14 @@ func TestPolicy_DomainChecks(t *testing.T) {
 	}
 }
 
+func TestHasControlChars_UnicodeCfAndLineSeparators(t *testing.T) {
+	for _, r := range []string{"a\u2028b", "a\u2029b", "a\u200bb", "a\ufeffb"} {
+		if !hasControlChars(r) {
+			t.Fatalf("expected hasControlChars(%q) = true", r)
+		}
+	}
+}
+
 func TestFuzzInvariant_NoRawLeak(t *testing.T) {
 	const sentinel = "RAW_SOULCASTER_FUZZ_SENTINEL_77"
 	_, _, err := LoadFromEnvValue(`{"slsa_level":"SLSA_BUILD_LEVEL_3","in_toto_provenance":true,"`+sentinel+`":"`+sentinel+`"}`, true)

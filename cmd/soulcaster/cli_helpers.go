@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime/debug"
 	"strings"
 
 	"github.com/bonjoski/soulcaster/pkg/ux"
+	"github.com/bonjoski/soulcaster/pkg/version"
 )
 
 func defaultJSONOutput() bool {
@@ -105,15 +105,12 @@ func renderUsageErr(stderr io.Writer, code, msg, fix string, asJSON, showWhy boo
 }
 
 func buildCommit() string {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range bi.Settings {
-			if s.Key == "vcs.revision" && strings.TrimSpace(s.Value) != "" {
-				if len(s.Value) > 12 {
-					return s.Value[:12]
-				}
-				return s.Value
-			}
+	info := version.Resolve()
+	if info.Commit != "" && info.Commit != "none" {
+		if len(info.Commit) > 12 {
+			return info.Commit[:12]
 		}
+		return info.Commit
 	}
 	return "dev"
 }

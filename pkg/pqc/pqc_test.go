@@ -1,6 +1,7 @@
 package pqc
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -245,5 +247,24 @@ func TestVerifyDigestSet_FailClosedANDSemantics(t *testing.T) {
 	}
 	if err := VerifyDigestSet(map[string]string{"sha512": d.SHA512, "SHA512": bad512}, d, true); !errors.Is(err, ErrDigestMismatch) {
 		t.Fatalf("expected ErrDigestMismatch for conflicting duplicate case keys, got: %v", err)
+	}
+}
+
+func TestParseMLDSA87PrivateKeyInline_Ed25519TrailingData(t *testing.T) {
+	if _, err := ParseMLDSA87PrivateKeyInline(rfc8032Ed25519PKCS8PEM + "\nTRAILING_GARBAGE"); err == nil || errors.Is(err, ErrLegacyRejectedStrict) {
+		t.Fatalf("expected trailing-data PEM error (not ErrLegacyRejectedStrict bypass), got: %v", err)
+	}
+	if err := mapFSConfineErr(syscall.ELOOP); !errors.Is(err, ErrSymlinkViolation) {
+		t.Fatalf("expected ELOOP to map to ErrSymlinkViolation, got: %v", err)
+	}
+}
+
+func TestHashReaderDual_MaxBytesContract(t *testing.T) {
+	d, n, err := HashReaderDual(bytes.NewReader([]byte("abc")), 0)
+	if err != nil || n != 3 || d.SHA512 == "" || d.SHA256 == "" {
+		t.Fatalf("HashReaderDual(0) unexpected result: d=%+v n=%d err=%v", d, n, err)
+	}
+	if _, _, err := HashReaderDual(bytes.NewReader([]byte("abc")), -1); err == nil {
+		t.Fatal("expected HashReaderDual(-1) to fail closed")
 	}
 }

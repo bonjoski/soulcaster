@@ -4,4 +4,4 @@ package astdiff
 
 import "os/exec"
 
-func configureBoundedProcGroup(_ *exec.Cmd) {}
+func setKillGroupCancel(_ *exec.Cmd) {}

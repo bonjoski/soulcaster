@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bonjoski/kit/proc"
 	"github.com/bonjoski/soulcaster/pkg/intoto"
 	"github.com/bonjoski/soulcaster/pkg/pqc"
 	"github.com/google/uuid"
@@ -299,11 +300,17 @@ func WrapContext(ctx context.Context, cfg Config) (*Result, error) {
 
 	// 6. Execute compiler inside the read-only staged snapshot with bounded context.
 	startTime := time.Now().UTC()
-	cmd := exec.CommandContext(ctx, execArgs[0], execArgs[1:]...)
-	cmd.Dir = stageDir
-	cmd.Env = cmdEnv
-	cmd.WaitDelay = 2 * time.Second
-	configureBoundedProcGroup(cmd)
+	cmd, err := proc.Command(ctx, execArgs[0], execArgs[1:], proc.Options{
+		Dir:          stageDir,
+		EnvAllowlist: []string{},
+		ExtraEnv:     cmdEnv,
+		WaitDelay:    2 * time.Second,
+		Setpgid:      true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("configure compiler command: %w", err)
+	}
+	setKillGroupCancel(cmd)
 	if cfg.Stdout != nil {
 		cmd.Stdout = cfg.Stdout
 	} else {

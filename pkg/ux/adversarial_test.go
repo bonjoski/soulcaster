@@ -172,3 +172,39 @@ func TestHeadlessConcurrency_N8NoPrompts(t *testing.T) {
 		t.Fatalf("N=8 concurrent renders exceeded 500ms budget: %v", elapsed)
 	}
 }
+
+func TestFixForward_RejectsUntrustedExplainTopic(t *testing.T) {
+	var buf bytes.Buffer
+	errObj := &FixForwardError{
+		Tool:         "soulcaster",
+		Code:         "SOULCASTER_ERR",
+		Summary:      "Summary",
+		WhyOneLiner:  "Why",
+		DeepWhy:      "Details",
+		ExplainTopic: "bad; rm -rf /",
+		ExitCode:     ExitGeneralErr,
+	}
+	if err := errObj.Render(&buf, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "explain") || strings.Contains(buf.String(), "rm -rf") {
+		t.Fatalf("untrusted ExplainTopic leaked into explain hint: %q", buf.String())
+	}
+
+	var usageBuf bytes.Buffer
+	usageErr := &FixForwardError{
+		Tool:         "soulcaster",
+		Code:         "SOULCASTER_USAGE",
+		Summary:      "Bad flag",
+		WhyOneLiner:  "Check flags",
+		DeepWhy:      "Deep",
+		ExplainTopic: "receipt",
+		ExitCode:     ExitUsageErr,
+	}
+	if err := usageErr.Render(&usageBuf, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(usageBuf.String(), "explain receipt") {
+		t.Fatalf("usage error (exit 2) must suppress explain hint: %q", usageBuf.String())
+	}
+}

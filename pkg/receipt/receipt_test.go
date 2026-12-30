@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/bonjoski/soulcaster/pkg/intoto"
@@ -243,5 +245,34 @@ func TestVerifyReceipt_SplitDigestPoisoningAndStrictLegacyRejection(t *testing.T
 	_ = os.WriteFile(smuggledPath, append(legacyJSONL, []byte(`{"extra":"line"}`+"\n")...), 0600)
 	if _, err := VerifyReceiptWithOptions(smuggledPath, art, false); err == nil {
 		t.Fatal("expected multi-line JSONL receipt to fail closed")
+	}
+}
+
+func TestCollectLocalGitMetadata_StatusOverflowMarksDirty(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script mock")
+	}
+
+	// Verify git status --porcelain overflow marks Dirty=true when >1 MiB of untracked entries exist.
+	binDir := t.TempDir()
+	fakeGit := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  rev-parse) if [ \"$2\" = \"HEAD\" ]; then echo 0123456789abcdef0123456789abcdef01234567; else echo main; fi ;;\n" +
+		"  status) dd if=/dev/zero bs=1024 count=1200 2>/dev/null | tr '\\0' 'M' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	meta := collectLocalGitMetadata(binDir)
+	if !meta.Dirty {
+		t.Fatalf("expected git status output overflow to fail closed as Dirty=true, got %+v", meta)
+	}
+}
+
+func TestMapReceiptFSConfineErr_MapsELOOPToSymlinkErr(t *testing.T) {
+	if err := mapReceiptFSConfineErr(syscall.ELOOP); !errors.Is(err, ErrSymlinkArtifact) {
+		t.Fatalf("expected ErrSymlinkArtifact for syscall.ELOOP, got %v", err)
 	}
 }
