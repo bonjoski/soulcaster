@@ -3,7 +3,7 @@ package version
 import kitbuildinfo "github.com/bonjoski/kit/buildinfo"
 
 // Version is the single source of truth for the Soulcaster semantic version.
-const Version = "v0.6.0"
+const Version = "v0.7.0"
 
 // Build provenance metadata injected at release build time via -ldflags.
 var (
